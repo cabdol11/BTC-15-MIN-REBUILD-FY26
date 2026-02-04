@@ -312,9 +312,17 @@ class BTC15MTrader:
                 should_exit = True
                 exit_reason = f"PROTECT PROFIT: Down {(1 - total_unrealized_pnl/self.peak_unrealized_pnl)*100:.0f}% from peak"
 
-        # RULE 3: REMOVED - Accept losses as part of the system
-        # Don't cut losses early - let positions run to settlement or profit target
-        # Losses are inevitable; long-term profitability is the goal
+        # RULE 3: If we were in profit and position moved 10%+ against us, take profit
+        # This protects gains from evaporating during volatile swings
+        elif self.peak_unrealized_pnl > 0 and profit_pct_of_entry <= -0.10:
+            # We were in profit but now down 10%+ from entry - take whatever profit remains
+            if total_unrealized_pnl > 0:
+                should_exit = True
+                exit_reason = f"PULLBACK EXIT: Was in profit, now {profit_pct_of_entry:.1%} from entry - locking gain"
+            elif total_unrealized_pnl > -self.peak_unrealized_pnl:
+                # Even if small loss, better to exit than risk bigger loss
+                should_exit = True
+                exit_reason = f"PULLBACK EXIT: Was in profit, now {profit_pct_of_entry:.1%} from entry - cutting early"
 
         # RULE 4: Take ANY profit if very close to settlement (2 min)
         elif minutes_left <= 2 and total_unrealized_pnl > 0:
