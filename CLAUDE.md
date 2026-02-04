@@ -18,6 +18,8 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 
 ### V4: Momentum Following (Current)
 - **Core Philosophy**: Follow the market, don't fight it. Accept losses as part of the system.
+- Added **10% pullback rule**: If was in profit and position moves 10%+ against entry, exit to protect gains
+- Added **position flip**: Can close losing position and immediately take opposite side if strong signal appears
 
 ## Key Learnings from Paper Trading
 
@@ -36,6 +38,28 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 - **Losses are inevitable**: Focus on long-term profitability, not avoiding every loss
 - **Late swings happen**: A position can be winning all the way until the last minute and still lose
 - **Small profits add up**: Multiple $1-3 scalps are valuable
+- **Position flips are expensive but necessary**: Losing -$59 on a flip hurts, but recovering +$12 on the other side is better than losing the full position
+
+## Session Results (Feb 4, 2026)
+
+### Paper Trading Session
+Starting capital: $1,000
+
+| Trade | Entry | Exit | P&L |
+|-------|-------|------|-----|
+| 44 NO @ $0.68 | $0.68 | $0.89 | +$9.18 |
+| 55 NO @ $0.91 | $0.91 | profit-take | +$1.21 (partial) |
+| 73 NO @ $0.97 | $0.97 | position flip @ $0.16 | -$59.13 |
+| 79 YES @ $0.84 | $0.84 | $0.99 | +$11.77 |
+| 71 NO @ $0.67 | $0.67 | $0.86 | +$13.40 |
+| 61 NO @ $0.96 | $0.96 | $0.98 | +$1.21 |
+
+**Key Observations:**
+1. **Profit-taking works well**: Multiple trades exited at 50-94% of max profit
+2. **Position flip saved partial loss**: Lost -$59 on NO but recovered +$12 on YES
+3. **High-probability entries ($0.90+)** have very limited profit potential but good win rate
+4. **Late-market volatility is extreme**: Position can swing from +30% to -80% in minutes
+5. **Market direction can reverse suddenly**: 8% UP can become 80% UP in 1 minute
 
 ## V4 Strategy Parameters
 
@@ -47,9 +71,11 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 
 ### Position Management
 - **No cut-loss logic**: Accept losses, let positions run to settlement or profit target
-- **Profit target**: 50% of max potential profit
+- **Profit target**: 50% of max potential profit (exit when reached)
 - **Profit protection**: Once up 25%+, exit if drops 40% from peak
-- **Near settlement**: Lock in any profit with <2 minutes left
+- **10% pullback rule**: If was in profit and now 10%+ below entry, exit to protect
+- **Near settlement**: Lock in any profit with <1 minute left
+- **Position flip**: If opposing signal is 10/10 confidence, close and flip
 
 ### Risk Parameters
 - Max position per strike: $75
