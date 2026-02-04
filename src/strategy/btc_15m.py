@@ -1,0 +1,732 @@
+"""
+Bitcoin 15-Minute Up/Down Strategy
+
+Trades KXBTC15M markets on Kalshi - simple binary bet on whether
+BTC price will be higher or lower after 15 minutes.
+
+Market Structure:
+- YES wins if: BTC price at end >= BTC price at start
+- NO wins if: BTC price at end < BTC price at start
+- Settlement: CF Benchmarks BRTI 1-minute average comparison
+"""
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Dict, Any
+from enum import Enum
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+from config.settings import RISK_PARAMS
+
+
+class SignalDirection(Enum):
+    UP = "yes"      # Bet on price going UP
+    DOWN = "no"     # Bet on price going DOWN
+    NEUTRAL = None  # No trade
+
+
+@dataclass
+class BTC15MSignal:
+    """Trading signal for 15-minute BTC market"""
+    timestamp: datetime
+    direction: SignalDirection
+    confidence: int  # 1-10
+    entry_price: float  # Price to pay for the bet
+    market_ticker: str
+    event_ticker: str
+
+    # Analysis details
+    momentum_score: float  # Recent momentum (-1 to +1)
+    volatility_regime: str  # "low", "normal", "high"
+    market_implied_prob: float  # What market thinks (from yes_bid/ask)
+    our_estimated_prob: float  # Our estimate
+    edge: float  # Our prob - market prob
+
+    reasoning: str
+
+    @property
+    def side(self) -> str:
+        return self.direction.value if self.direction != SignalDirection.NEUTRAL else None
+
+
+@dataclass
+class BTC15MMarket:
+    """Parsed 15-minute BTC market data"""
+    ticker: str
+    event_ticker: str
+    title: str
+    status: str
+
+    # Times
+    open_time: datetime
+    close_time: datetime
+    settlement_time: datetime
+
+    # Reference price (price to beat)
+    reference_price: float
+
+    # Market prices
+    yes_bid: float
+    yes_ask: float
+    no_bid: float
+    no_ask: float
+    last_price: float
+
+    # Liquidity
+    volume: int
+    open_interest: int
+    liquidity: float
+
+    @property
+    def yes_mid(self) -> float:
+        if self.yes_bid > 0 and self.yes_ask > 0:
+            return (self.yes_bid + self.yes_ask) / 2
+        return 0.50
+
+    @property
+    def spread(self) -> float:
+        if self.yes_bid > 0 and self.yes_ask > 0:
+            return self.yes_ask - self.yes_bid
+        return 1.0
+
+    @property
+    def implied_up_prob(self) -> float:
+        """Market's implied probability of UP"""
+        return self.yes_mid
+
+
+class BTC15MStrategy:
+    """
+    Strategy for trading Bitcoin 15-minute Up/Down markets
+
+    V2: Mean-Reversion Focused
+
+    Key Insight: In 15-minute windows, price tends to mean-revert.
+    Momentum signals often arrive too late and get reversed.
+
+    Core Strategy:
+    1. Price Position - The #1 factor. If BTC is above reference, YES is likely.
+    2. Contrarian - Fade extreme market pricing when price doesn't confirm
+    3. Mean Reversion - Fade strong recent momentum, not follow it
+    4. Higher Edge Requirements - Only trade with 12%+ edge
+    """
+
+    def __init__(self):
+        self.risk = RISK_PARAMS
+
+        # Strategy parameters - V2 (more conservative, mean-reversion focused)
+        self.momentum_lookback_minutes = 15
+        self.min_edge_to_trade = 0.12  # INCREASED: Need 12% edge minimum (was 5%)
+        self.min_confidence = 7  # INCREASED: Minimum confidence to trade (was 6)
+
+        # Market pricing thresholds for contrarian trades
+        self.extreme_bullish_threshold = 0.70  # LOWERED: Fade at 70%+ (was 75%)
+        self.extreme_bearish_threshold = 0.30  # RAISED: Fade at 30%- (was 25%)
+
+        # Price position thresholds (key driver)
+        self.strong_above_ref = 0.003  # 0.3% above = strong YES signal
+        self.strong_below_ref = -0.003  # 0.3% below = strong NO signal
+
+    def analyze(
+        self,
+        market: BTC15MMarket,
+        price_history: List[Dict[str, Any]],  # Recent price data
+        minutes_until_close: int
+    ) -> Optional[BTC15MSignal]:
+        """
+        Analyze market conditions and generate trading signal
+
+        Args:
+            market: The 15-minute market data
+            price_history: Recent BTC prices [{timestamp, price}, ...]
+            minutes_until_close: Minutes until market closes
+
+        Returns:
+            BTC15MSignal if opportunity found, None otherwise
+        """
+        if market.status != "active":
+            return None
+
+        # Need price history for analysis
+        if len(price_history) < 5:
+            return None
+
+        # Don't trade in last 2 minutes (too risky, slippage)
+        if minutes_until_close < 2:
+            return None
+
+        # Calculate indicators
+        momentum = self._calculate_momentum(price_history)
+        volatility = self._calculate_volatility(price_history)
+        vol_regime = self._classify_volatility(volatility)
+
+        # Get market's view
+        market_prob = market.implied_up_prob
+
+        # Determine our probability estimate
+        our_prob, reasoning = self._estimate_probability(
+            momentum=momentum,
+            volatility=volatility,
+            vol_regime=vol_regime,
+            market_prob=market_prob,
+            price_history=price_history,
+            reference_price=market.reference_price
+        )
+
+        # Calculate edge
+        edge_for_up = our_prob - market_prob
+        edge_for_down = (1 - our_prob) - (1 - market_prob)
+
+        # Get current price vs reference for sanity checks
+        current_price = price_history[-1]["price"] if price_history else market.reference_price
+        price_vs_ref = (current_price - market.reference_price) / market.reference_price
+
+        # Determine direction based on edge
+        direction = SignalDirection.NEUTRAL
+        edge = 0
+        entry_price = 0
+
+        # =================================================================
+        # TRADE SELECTION: Two types of trades
+        # =================================================================
+        # Type 1: Edge trades (market mispricing) - need 12%+ edge
+        # Type 2: High-probability trades (price confirms direction) - lower edge ok
+
+        # HIGH-PROBABILITY TRADE: Price strongly confirms direction
+        # When price is significantly above/below reference, we can take
+        # smaller-edge trades because win probability is high.
+        # Key insight: Even 5% edge at 90% win rate is very profitable!
+        high_prob_threshold = 0.003  # 0.3% above/below reference
+        min_edge_high_prob = 0.02    # Only need 2% edge for high-prob trades
+
+        if price_vs_ref >= high_prob_threshold:
+            # Price is WELL ABOVE reference - high probability YES wins
+            # Take the trade if there's any reasonable edge
+            if edge_for_up >= min_edge_high_prob:
+                direction = SignalDirection.UP
+                edge = edge_for_up
+                entry_price = market.yes_ask
+            # Don't bet DOWN when price is well above reference
+
+        elif price_vs_ref <= -high_prob_threshold:
+            # Price is WELL BELOW reference - high probability NO wins
+            # Take the trade if there's any reasonable edge
+            if edge_for_down >= min_edge_high_prob:
+                direction = SignalDirection.DOWN
+                edge = edge_for_down
+                entry_price = market.no_ask
+            # Don't bet UP when price is well below reference
+
+        else:
+            # Price is NEAR reference - need higher edge (standard edge trades)
+            if edge_for_up >= self.min_edge_to_trade and price_vs_ref >= 0:
+                direction = SignalDirection.UP
+                edge = edge_for_up
+                entry_price = market.yes_ask
+            elif edge_for_down >= self.min_edge_to_trade and price_vs_ref <= 0:
+                direction = SignalDirection.DOWN
+                edge = edge_for_down
+                entry_price = market.no_ask
+
+        if direction == SignalDirection.NEUTRAL:
+            return None
+
+        # Calculate confidence (1-10)
+        confidence = self._calculate_confidence(
+            edge=edge,
+            vol_regime=vol_regime,
+            momentum=momentum,
+            spread=market.spread,
+            liquidity=market.liquidity,
+            minutes_left=minutes_until_close
+        )
+
+        if confidence < self.min_confidence:
+            return None
+
+        return BTC15MSignal(
+            timestamp=datetime.now(),
+            direction=direction,
+            confidence=confidence,
+            entry_price=entry_price,
+            market_ticker=market.ticker,
+            event_ticker=market.event_ticker,
+            momentum_score=momentum,
+            volatility_regime=vol_regime,
+            market_implied_prob=market_prob,
+            our_estimated_prob=our_prob,
+            edge=edge,
+            reasoning=reasoning
+        )
+
+    def _calculate_momentum(self, price_history: List[Dict]) -> float:
+        """
+        Calculate momentum score from -1 (strong down) to +1 (strong up)
+        """
+        if len(price_history) < 2:
+            return 0
+
+        # Get recent price change
+        recent_prices = [p["price"] for p in price_history[-15:]]  # Last 15 data points
+
+        if len(recent_prices) < 2:
+            return 0
+
+        start_price = recent_prices[0]
+        end_price = recent_prices[-1]
+
+        pct_change = (end_price - start_price) / start_price
+
+        # Normalize to -1 to +1 range
+        # 1% move = 1.0 momentum
+        momentum = pct_change / 0.01
+        momentum = max(-1, min(1, momentum))
+
+        return momentum
+
+    def _calculate_volatility(self, price_history: List[Dict]) -> float:
+        """Calculate recent volatility (standard deviation of returns)"""
+        if len(price_history) < 3:
+            return 0
+
+        prices = [p["price"] for p in price_history[-30:]]
+
+        if len(prices) < 3:
+            return 0
+
+        # Calculate returns
+        returns = [(prices[i] - prices[i-1]) / prices[i-1]
+                   for i in range(1, len(prices))]
+
+        # Standard deviation
+        mean_return = sum(returns) / len(returns)
+        variance = sum((r - mean_return) ** 2 for r in returns) / len(returns)
+        std_dev = variance ** 0.5
+
+        return std_dev
+
+    def _classify_volatility(self, volatility: float) -> str:
+        """Classify volatility regime"""
+        # Typical BTC 15-min volatility ranges
+        if volatility < 0.001:  # < 0.1%
+            return "low"
+        elif volatility < 0.003:  # 0.1% - 0.3%
+            return "normal"
+        else:
+            return "high"
+
+    def _estimate_probability(
+        self,
+        momentum: float,
+        volatility: float,
+        vol_regime: str,
+        market_prob: float,
+        price_history: List[Dict],
+        reference_price: float
+    ) -> tuple[float, str]:
+        """
+        V2: Mean-Reversion Focused Probability Estimation
+
+        Key changes from V1:
+        - Price position is primary driver (not momentum)
+        - Momentum is used as FADE signal, not follow signal
+        - Stronger contrarian adjustments
+        - More conservative overall probability estimates
+
+        Returns: (probability, reasoning)
+        """
+        # Start with neutral base (removed bullish bias)
+        base_prob = 0.50
+        reasoning_parts = []
+
+        # Get current price vs reference
+        current_price = price_history[-1]["price"] if price_history else reference_price
+        price_vs_ref = (current_price - reference_price) / reference_price
+
+        # =================================================================
+        # ADJUSTMENT 1: Current Price Position (PRIMARY FACTOR)
+        # =================================================================
+        # This is BY FAR the most important factor.
+        # When price is significantly above/below reference, the probability
+        # of staying there is HIGH. We need aggressive adjustments to match
+        # or exceed market pricing so we can capture value.
+        position_adj = 0
+        if price_vs_ref >= 0.008:  # >0.8% above - extremely strong YES (~95%)
+            position_adj = 0.45
+            reasoning_parts.append(f"Price {price_vs_ref*100:.2f}% ABOVE ref - HIGH PROB YES")
+        elif price_vs_ref >= 0.005:  # 0.5-0.8% above - very strong YES (~90%)
+            position_adj = 0.40
+            reasoning_parts.append(f"Price {price_vs_ref*100:.2f}% ABOVE ref - very strong YES")
+        elif price_vs_ref >= 0.003:  # 0.3-0.5% above - strong YES (~80%)
+            position_adj = 0.30
+            reasoning_parts.append(f"Price {price_vs_ref*100:.2f}% above ref - strong YES")
+        elif price_vs_ref >= 0.001:  # 0.1-0.3% above - lean YES (~65%)
+            position_adj = 0.15
+            reasoning_parts.append(f"Price slightly above ref ({price_vs_ref*100:.2f}%)")
+        elif price_vs_ref <= -0.008:  # >0.8% below - extremely strong NO (~95%)
+            position_adj = -0.45
+            reasoning_parts.append(f"Price {abs(price_vs_ref)*100:.2f}% BELOW ref - HIGH PROB NO")
+        elif price_vs_ref <= -0.005:  # 0.5-0.8% below - very strong NO (~90%)
+            position_adj = -0.40
+            reasoning_parts.append(f"Price {abs(price_vs_ref)*100:.2f}% BELOW ref - very strong NO")
+        elif price_vs_ref <= -0.003:  # 0.3-0.5% below - strong NO (~80%)
+            position_adj = -0.30
+            reasoning_parts.append(f"Price {abs(price_vs_ref)*100:.2f}% below ref - strong NO")
+        elif price_vs_ref <= -0.001:  # 0.1-0.3% below - lean NO (~65%)
+            position_adj = -0.15
+            reasoning_parts.append(f"Price slightly below ref ({abs(price_vs_ref)*100:.2f}%)")
+
+        # =================================================================
+        # ADJUSTMENT 2: MEAN REVERSION (FADE Momentum)
+        # =================================================================
+        # Key insight: In 15-min windows, strong recent moves tend to REVERSE
+        # This is the opposite of momentum following!
+        mean_reversion_adj = 0
+        if abs(momentum) > 0.4:  # Very strong momentum - expect reversal
+            if momentum > 0:
+                # Price rallied hard - expect pullback (lean NO)
+                mean_reversion_adj = -0.08
+                reasoning_parts.append(f"Strong rally ({momentum:.2f}) - expect pullback")
+            else:
+                # Price dumped hard - expect bounce (lean YES)
+                mean_reversion_adj = 0.08
+                reasoning_parts.append(f"Sharp drop ({momentum:.2f}) - expect bounce")
+        elif abs(momentum) > 0.25:  # Moderate momentum - slight fade
+            if momentum > 0:
+                mean_reversion_adj = -0.04
+                reasoning_parts.append(f"Moderate rally - slight fade")
+            else:
+                mean_reversion_adj = 0.04
+                reasoning_parts.append(f"Moderate dip - slight fade")
+        # Small momentum (<0.25) - no mean reversion signal
+
+        # =================================================================
+        # ADJUSTMENT 3: Contrarian Signal (Fade Extreme Market Pricing)
+        # =================================================================
+        # If market is extremely confident but price doesn't justify it, FADE
+        contrarian_adj = 0
+        if market_prob >= 0.75:  # Market very bullish (75%+)
+            if price_vs_ref < 0.002:  # But price isn't convincingly above
+                # Market is overly bullish - fade it
+                fade_strength = min(0.12, (market_prob - 0.70) * 0.4)
+                contrarian_adj = -fade_strength
+                reasoning_parts.append(f"Market overconfident at {market_prob:.0%} - FADE")
+            # else: price confirms bullishness, don't fade
+        elif market_prob <= 0.25:  # Market very bearish (25%-)
+            if price_vs_ref > -0.002:  # But price isn't convincingly below
+                # Market is overly bearish - fade it
+                fade_strength = min(0.12, (0.30 - market_prob) * 0.4)
+                contrarian_adj = fade_strength
+                reasoning_parts.append(f"Market too bearish at {market_prob:.0%} - FADE")
+            # else: price confirms bearishness, don't fade
+
+        # =================================================================
+        # ADJUSTMENT 4: Volatility
+        # =================================================================
+        vol_adj = 0
+        if vol_regime == "high":
+            # High vol = anything can happen, pull toward 50%
+            current_estimate = base_prob + position_adj + mean_reversion_adj + contrarian_adj
+            vol_adj = (0.50 - current_estimate) * 0.25
+            reasoning_parts.append("High vol - reduced confidence")
+
+        # =================================================================
+        # COMBINE
+        # =================================================================
+        our_prob = base_prob + position_adj + mean_reversion_adj + contrarian_adj + vol_adj
+
+        # Clamp to reasonable range (never go below 15% or above 85%)
+        our_prob = max(0.15, min(0.85, our_prob))
+
+        reasoning = "; ".join(reasoning_parts) if reasoning_parts else "No clear signal"
+
+        return our_prob, reasoning
+
+    def _calculate_confidence(
+        self,
+        edge: float,
+        vol_regime: str,
+        momentum: float,
+        spread: float,
+        liquidity: float,
+        minutes_left: int
+    ) -> int:
+        """
+        V2: Calculate confidence score 1-10
+
+        More conservative - requires higher edge and better conditions
+        """
+        confidence = 4  # Start lower (was 5)
+
+        # Edge contribution (+1 to +4) - higher thresholds
+        if edge >= 0.25:
+            confidence += 4
+        elif edge >= 0.18:
+            confidence += 3
+        elif edge >= 0.14:
+            confidence += 2
+        elif edge >= 0.12:
+            confidence += 1
+
+        # Time in window bonus - sweet spot is 5-10 minutes before close
+        if 5 <= minutes_left <= 10:
+            confidence += 1  # Best time to trade
+        elif minutes_left < 3:
+            confidence -= 2  # Too risky near close
+        elif minutes_left > 12:
+            confidence -= 1  # Too early, things can change
+
+        # Spread penalty (-1 to -2)
+        if spread > 0.06:
+            confidence -= 2
+        elif spread > 0.04:
+            confidence -= 1
+
+        # Liquidity bonus (+1)
+        if liquidity > 50000:
+            confidence += 1
+
+        # Vol regime adjustment
+        if vol_regime == "high":
+            confidence -= 2  # Much more uncertainty (was -1)
+        elif vol_regime == "low":
+            confidence += 1  # Low vol = more predictable
+
+        return max(1, min(10, confidence))
+
+    def calculate_position_size(
+        self,
+        signal: BTC15MSignal,
+        available_capital: float
+    ) -> int:
+        """Calculate position size using Kelly criterion"""
+        if not signal or signal.direction == SignalDirection.NEUTRAL:
+            return 0
+
+        # Estimate win probability from our analysis
+        if signal.direction == SignalDirection.UP:
+            win_prob = signal.our_estimated_prob
+        else:
+            win_prob = 1 - signal.our_estimated_prob
+
+        entry_price = signal.entry_price
+
+        if entry_price <= 0 or entry_price >= 1:
+            return 0
+
+        # Calculate expected value first
+        # EV = win_prob * (1 - entry_price) - (1 - win_prob) * entry_price
+        ev = win_prob * (1 - entry_price) - (1 - win_prob) * entry_price
+
+        # Only trade if positive expected value
+        if ev <= 0:
+            return 0
+
+        # Kelly formula: f* = (b*p - q) / b
+        b = (1 - entry_price) / entry_price  # Odds
+        q = 1 - win_prob
+        kelly = (b * win_prob - q) / b if b > 0 else 0
+
+        # Fractional Kelly (quarter Kelly for safety)
+        kelly_fraction = max(0, kelly * self.risk.kelly_fraction)
+
+        # Calculate position
+        position_dollars = available_capital * kelly_fraction
+        position_dollars = min(position_dollars, self.risk.max_position_per_strike)
+
+        num_contracts = int(position_dollars / entry_price)
+        return max(0, num_contracts)
+
+
+def parse_btc15m_market(market_data: Dict) -> BTC15MMarket:
+    """Parse API response into BTC15MMarket object"""
+
+    # Extract reference price from subtitle
+    reference_price = market_data.get("floor_strike", 0)
+
+    # Parse times
+    def parse_time(time_str):
+        if time_str:
+            return datetime.fromisoformat(time_str.replace("Z", "+00:00"))
+        return datetime.now(timezone.utc)
+
+    return BTC15MMarket(
+        ticker=market_data.get("ticker", ""),
+        event_ticker=market_data.get("event_ticker", ""),
+        title=market_data.get("title", ""),
+        status=market_data.get("status", ""),
+        open_time=parse_time(market_data.get("open_time")),
+        close_time=parse_time(market_data.get("close_time")),
+        settlement_time=parse_time(market_data.get("expected_expiration_time")),
+        reference_price=reference_price,
+        yes_bid=market_data.get("yes_bid", 0) / 100,
+        yes_ask=market_data.get("yes_ask", 0) / 100,
+        no_bid=market_data.get("no_bid", 0) / 100,
+        no_ask=market_data.get("no_ask", 0) / 100,
+        last_price=market_data.get("last_price", 0) / 100,
+        volume=market_data.get("volume", 0),
+        open_interest=market_data.get("open_interest", 0),
+        liquidity=market_data.get("liquidity", 0) / 100
+    )
+
+
+class BTC15MClient:
+    """Client for fetching BTC 15-minute market data"""
+
+    SERIES_TICKER = "KXBTC15M"
+
+    def __init__(self):
+        import requests
+        self.session = requests.Session()
+        self.base_url = "https://api.elections.kalshi.com/trade-api/v2"
+
+    def get_active_market(self) -> Optional[BTC15MMarket]:
+        """Get the currently active 15-minute BTC market"""
+        try:
+            # Get open events
+            response = self.session.get(
+                f"{self.base_url}/events",
+                params={
+                    "series_ticker": self.SERIES_TICKER,
+                    "status": "open",
+                    "limit": 5
+                }
+            )
+            response.raise_for_status()
+            events = response.json().get("events", [])
+
+            if not events:
+                return None
+
+            # Get markets for the first event
+            event_ticker = events[0]["event_ticker"]
+            response = self.session.get(
+                f"{self.base_url}/markets",
+                params={"event_ticker": event_ticker, "limit": 5}
+            )
+            response.raise_for_status()
+            markets = response.json().get("markets", [])
+
+            if not markets:
+                return None
+
+            # Find active market with valid reference price
+            for m in markets:
+                if m.get("status") == "active" and m.get("floor_strike", 0) > 0:
+                    return parse_btc15m_market(m)
+
+            # Fallback to first market with valid reference price
+            for m in markets:
+                if m.get("floor_strike", 0) > 0:
+                    return parse_btc15m_market(m)
+
+            return None
+
+        except Exception as e:
+            print(f"Error fetching BTC 15M market: {e}")
+            return None
+
+    def get_upcoming_markets(self, limit: int = 5) -> List[BTC15MMarket]:
+        """Get upcoming 15-minute BTC markets"""
+        try:
+            response = self.session.get(
+                f"{self.base_url}/events",
+                params={
+                    "series_ticker": self.SERIES_TICKER,
+                    "status": "open",
+                    "limit": limit
+                }
+            )
+            response.raise_for_status()
+            events = response.json().get("events", [])
+
+            markets = []
+            for event in events:
+                event_ticker = event["event_ticker"]
+                resp = self.session.get(
+                    f"{self.base_url}/markets",
+                    params={"event_ticker": event_ticker, "limit": 1}
+                )
+                resp.raise_for_status()
+                market_data = resp.json().get("markets", [])
+                if market_data:
+                    markets.append(parse_btc15m_market(market_data[0]))
+
+            return markets
+
+        except Exception as e:
+            print(f"Error fetching upcoming markets: {e}")
+            return []
+
+
+def main():
+    """Test the BTC 15M strategy"""
+    print("=" * 60)
+    print("BTC 15-MINUTE STRATEGY TEST")
+    print("=" * 60)
+
+    # Get current market
+    client = BTC15MClient()
+    market = client.get_active_market()
+
+    if not market:
+        print("No active 15-minute market found")
+        return
+
+    print(f"\nActive Market: {market.ticker}")
+    print(f"Title: {market.title}")
+    print(f"Status: {market.status}")
+    print(f"Reference Price: ${market.reference_price:,.2f}")
+    print(f"\nMarket Prices:")
+    print(f"  YES: bid=${market.yes_bid:.2f} ask=${market.yes_ask:.2f}")
+    print(f"  NO:  bid=${market.no_bid:.2f} ask=${market.no_ask:.2f}")
+    print(f"  Spread: ${market.spread:.2f}")
+    print(f"  Implied UP prob: {market.implied_up_prob:.1%}")
+    print(f"\nLiquidity: ${market.liquidity:,.0f}")
+    print(f"Volume: {market.volume:,}")
+    print(f"Open Interest: {market.open_interest:,}")
+
+    # Create mock price history for testing
+    current_price = market.reference_price * 1.002  # Slightly above reference
+    mock_history = [
+        {"timestamp": datetime.now() - timedelta(minutes=i), "price": current_price - (i * 10)}
+        for i in range(20, 0, -1)
+    ]
+
+    print(f"\nMock current price: ${current_price:,.2f}")
+    print(f"Price vs reference: {(current_price/market.reference_price - 1)*100:+.2f}%")
+
+    # Calculate time until close
+    now = datetime.now(timezone.utc)
+    close_time = market.close_time
+    minutes_left = int((close_time - now).total_seconds() / 60)
+    print(f"Minutes until close: {minutes_left}")
+
+    # Run strategy
+    strategy = BTC15MStrategy()
+    signal = strategy.analyze(market, mock_history, minutes_left)
+
+    if signal:
+        print(f"\n*** SIGNAL ***")
+        print(f"Direction: {signal.direction.name}")
+        print(f"Side to buy: {signal.side.upper()}")
+        print(f"Entry price: ${signal.entry_price:.2f}")
+        print(f"Confidence: {signal.confidence}/10")
+        print(f"\nAnalysis:")
+        print(f"  Momentum: {signal.momentum_score:.2f}")
+        print(f"  Vol Regime: {signal.volatility_regime}")
+        print(f"  Market prob: {signal.market_implied_prob:.1%}")
+        print(f"  Our prob: {signal.our_estimated_prob:.1%}")
+        print(f"  Edge: {signal.edge:.1%}")
+        print(f"\nReasoning: {signal.reasoning}")
+
+        # Position sizing
+        position = strategy.calculate_position_size(signal, 1000)
+        print(f"\nPosition size (with $1000): {position} contracts")
+    else:
+        print("\nNo trading signal generated")
+
+
+if __name__ == "__main__":
+    main()
