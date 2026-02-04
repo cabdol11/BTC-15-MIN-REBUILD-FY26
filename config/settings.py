@@ -25,12 +25,12 @@ SETTLEMENT_FEE_RATE = 0.007  # 0.7% fee on winnings
 
 @dataclass
 class RiskParameters:
-    """Risk management settings - V2 (more conservative)"""
-    max_position_per_strike: float = 75.0  # Reduced: Max $ per strike (was 100)
-    max_daily_loss: float = 200.0  # Reduced: Daily loss limit (was 500)
-    max_open_positions: int = 5  # Reduced: Max concurrent positions (was 10)
-    min_edge_threshold: float = 0.12  # INCREASED: 12% minimum edge (was 5%)
-    kelly_fraction: float = 0.15  # REDUCED: 15% Kelly for safety (was 25%)
+    """Risk management settings - V3 (aggressive high-probability capture)"""
+    max_position_per_strike: float = 75.0  # Max $ per strike
+    max_daily_loss: float = 200.0  # Daily loss limit
+    max_open_positions: int = 5  # Max concurrent positions
+    min_edge_threshold: float = 0.005  # V3: 0.5% minimum edge (lowered for high-prob trades)
+    kelly_fraction: float = 0.15  # 15% Kelly for safety
 
 @dataclass
 class StrategyParameters:

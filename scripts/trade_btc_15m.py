@@ -51,6 +51,12 @@ class BTC15MTrader:
         self.trades: List[Dict] = []
         self.price_history: List[Dict] = []
 
+        # Profit-taking parameters - V4: More patient, let winners run
+        self.profit_target_pct = 0.50      # Take profit at 50% of max potential
+        self.profit_protect_threshold = 0.25  # Protect profits once up 25%+
+        self.profit_drawdown_exit = 0.40   # Exit if lose 40% of peak profit
+        self.peak_unrealized_pnl = 0.0     # Track highest profit reached
+
         # Session stats
         self.session_start = datetime.now()
 
@@ -117,10 +123,23 @@ class BTC15MTrader:
         minutes_left = int((market.close_time - now_utc).total_seconds() / 60)
         print(f"  Time left: {minutes_left} minutes")
 
-        # Check for settlement of current position
+        # Check for settlement or profit-taking on current position
         if self.current_position:
-            self._check_settlement(market, now_utc)
-            return  # Don't open new position while one is open
+            # First check if we should take profit early
+            closed = self._check_profit_taking(market, minutes_left)
+            if closed:
+                # Position closed - allow re-entry this cycle if conditions met
+                pass
+            else:
+                # Still holding - check for position flip opportunity
+                # If market gives opposite signal, close current and flip
+                self._check_settlement(market, now_utc)
+                if self.current_position:  # Still open after settlement check
+                    # Check if we should flip the position
+                    self._update_price_history()
+                    flip_closed = self._check_position_flip(market, minutes_left)
+                    if not flip_closed:
+                        return  # Don't open new position while one is open
 
         # Update price history
         self._update_price_history()
@@ -133,11 +152,12 @@ class BTC15MTrader:
         else:
             print("  Current BTC: N/A (using market data)")
 
-        # Don't trade in last 2 minutes or first 2 minutes
-        if minutes_left < 2:
+        # V4: Trade closer to settlement - only need 1 minute for execution
+        if minutes_left < 1:
             print("  Too close to settlement - waiting")
             return
 
+        # Start trading earlier in the window
         if minutes_left > 13:
             print("  Too early in the window - waiting")
             return
@@ -213,6 +233,7 @@ class BTC15MTrader:
                 "close_time": market.close_time
             }
             self.capital -= cost
+            self.peak_unrealized_pnl = 0.0  # Reset peak tracking for new position
 
             print(f"\n  [PAPER] FILLED: {position_size} {signal.side.upper()} @ ${signal.entry_price:.2f}")
             print(f"  Cost: ${cost:.2f}")
@@ -220,6 +241,210 @@ class BTC15MTrader:
         else:
             # TODO: Real Kalshi order execution
             print("  [LIVE trading not yet implemented]")
+
+    def _check_profit_taking(self, market: BTC15MMarket, minutes_left: int) -> bool:
+        """
+        Check if we should take profit on current position early.
+
+        V3 Profit-Taking Logic:
+        1. Calculate unrealized P&L based on current market prices
+        2. Track peak profit reached
+        3. Take profit if:
+           - Hit profit target (40% of max potential)
+           - OR profit is declining from peak (down 50% from peak)
+        4. Also exit if position is turning into a loss
+
+        Returns True if position was closed, False otherwise.
+        """
+        if not self.current_position:
+            return False
+
+        pos = self.current_position
+
+        # Calculate what we could sell for right now
+        # For YES position: sell at yes_bid
+        # For NO position: sell at no_bid (which is 1 - yes_ask)
+        if pos["side"] == "yes":
+            current_sell_price = market.yes_bid
+        else:
+            current_sell_price = market.no_bid
+
+        if current_sell_price <= 0:
+            # Can't determine exit price
+            return False
+
+        # Calculate unrealized P&L per contract
+        entry_price = pos["entry_price"]
+        pnl_per_contract = current_sell_price - entry_price
+        total_unrealized_pnl = pnl_per_contract * pos["contracts"]
+
+        # Calculate max potential profit (if contract settles at $1)
+        max_profit_per_contract = 1.0 - entry_price
+        max_profit = max_profit_per_contract * pos["contracts"]
+
+        # Calculate profit as percentage of max
+        profit_pct_of_max = pnl_per_contract / max_profit_per_contract if max_profit_per_contract > 0 else 0
+
+        # Update peak profit tracking
+        if total_unrealized_pnl > self.peak_unrealized_pnl:
+            self.peak_unrealized_pnl = total_unrealized_pnl
+
+        # Calculate profit as percentage of entry (for display)
+        profit_pct_of_entry = pnl_per_contract / entry_price if entry_price > 0 else 0
+
+        print(f"  Position: {pos['contracts']} {pos['side'].upper()} @ ${entry_price:.2f}")
+        print(f"  Can sell at: ${current_sell_price:.2f} ({profit_pct_of_entry:+.1%})")
+        print(f"  Unrealized P&L: ${total_unrealized_pnl:+.2f} ({profit_pct_of_max:.0%} of max)")
+
+        # Decision logic
+        should_exit = False
+        exit_reason = ""
+
+        # RULE 1: Take profit if we've captured enough of the max potential
+        if profit_pct_of_max >= self.profit_target_pct:
+            should_exit = True
+            exit_reason = f"TARGET HIT: {profit_pct_of_max:.0%} of max profit"
+
+        # RULE 2: Protect profits - if we were up 15%+ and now losing from peak
+        elif self.peak_unrealized_pnl > 0 and profit_pct_of_entry >= self.profit_protect_threshold:
+            # We're in profit protection mode
+            if total_unrealized_pnl < self.peak_unrealized_pnl * (1 - self.profit_drawdown_exit):
+                should_exit = True
+                exit_reason = f"PROTECT PROFIT: Down {(1 - total_unrealized_pnl/self.peak_unrealized_pnl)*100:.0f}% from peak"
+
+        # RULE 3: REMOVED - Accept losses as part of the system
+        # Don't cut losses early - let positions run to settlement or profit target
+        # Losses are inevitable; long-term profitability is the goal
+
+        # RULE 4: Take ANY profit if very close to settlement (2 min)
+        elif minutes_left <= 2 and total_unrealized_pnl > 0:
+            should_exit = True
+            exit_reason = f"TAKE PROFIT: {minutes_left}min left, locking in gain"
+
+        if should_exit:
+            print(f"\n  *** EARLY EXIT: {exit_reason} ***")
+            self._close_position_early(market, current_sell_price, exit_reason)
+            return True
+
+        return False
+
+    def _check_position_flip(self, market: BTC15MMarket, minutes_left: int) -> bool:
+        """
+        Check if we should flip our position based on new signal.
+
+        If we're holding YES but strategy now says DOWN strongly, or
+        if we're holding NO but strategy now says UP strongly,
+        close current and allow new position to be taken.
+
+        Returns True if position was closed for flip, False otherwise.
+        """
+        if not self.current_position:
+            return False
+
+        pos = self.current_position
+
+        # Generate new signal
+        signal = self.strategy.analyze(
+            market=market,
+            price_history=self.price_history,
+            minutes_until_close=minutes_left
+        )
+
+        if not signal:
+            return False
+
+        # Check if signal is opposite to our current position
+        current_side = pos["side"]
+        new_side = signal.side
+
+        if current_side == new_side:
+            return False  # Same direction, no flip needed
+
+        # We have an opposite signal - should we flip?
+        # Only flip if new signal has reasonable confidence
+        if signal.confidence < 7:
+            return False  # Not confident enough to flip
+
+        # Calculate current position's unrealized P&L
+        if current_side == "yes":
+            current_sell_price = market.yes_bid
+        else:
+            current_sell_price = market.no_bid
+
+        unrealized_pnl = (current_sell_price - pos["entry_price"]) * pos["contracts"]
+
+        # Decide whether to flip
+        # Flip if: (a) we're at a loss AND (b) new signal looks better
+        # OR: new signal is very confident (8+)
+        should_flip = False
+        flip_reason = ""
+
+        if signal.confidence >= 8:
+            should_flip = True
+            flip_reason = f"FLIP: Strong {signal.direction.name} signal (conf {signal.confidence}/10)"
+        elif unrealized_pnl < 0 and signal.confidence >= 7:
+            should_flip = True
+            flip_reason = f"FLIP: At loss ${unrealized_pnl:.2f}, better {signal.direction.name} opportunity"
+
+        if should_flip:
+            print(f"\n  *** POSITION FLIP DETECTED ***")
+            print(f"  Current: {pos['contracts']} {current_side.upper()} @ ${pos['entry_price']:.2f}")
+            print(f"  New signal: {signal.direction.name} (conf {signal.confidence}/10)")
+            print(f"  Unrealized P&L: ${unrealized_pnl:+.2f}")
+
+            self._close_position_early(market, current_sell_price, flip_reason)
+            return True
+
+        return False
+
+    def _close_position_early(self, market: BTC15MMarket, sell_price: float, reason: str):
+        """Close position before settlement by selling contracts"""
+        if not self.current_position:
+            return
+
+        pos = self.current_position
+
+        # Calculate actual P&L
+        pnl_per_contract = sell_price - pos["entry_price"]
+        gross_pnl = pnl_per_contract * pos["contracts"]
+
+        # Approximate fee (0.7% of proceeds if positive)
+        fee = max(0, gross_pnl * 0.007)
+        net_pnl = gross_pnl - fee
+
+        # Return capital
+        # We get: entry cost + net P&L
+        entry_cost = pos["contracts"] * pos["entry_price"]
+        self.capital += entry_cost + net_pnl
+
+        print(f"  [PAPER] SOLD: {pos['contracts']} {pos['side'].upper()} @ ${sell_price:.2f}")
+        print(f"  Entry was: ${pos['entry_price']:.2f}")
+        print(f"  Gross P&L: ${gross_pnl:+.2f}")
+        print(f"  Fee: ${fee:.2f}")
+        print(f"  Net P&L: ${net_pnl:+.2f}")
+        print(f"  Capital: ${self.capital:.2f}")
+
+        # Record trade
+        result = "WIN" if net_pnl > 0 else "LOSS"
+        self.trades.append({
+            "ticker": pos["ticker"],
+            "side": pos["side"],
+            "contracts": pos["contracts"],
+            "entry_price": pos["entry_price"],
+            "exit_price": sell_price,
+            "exit_reason": reason,
+            "result": result,
+            "pnl": net_pnl,
+            "entry_time": pos["entry_time"],
+            "settlement_time": datetime.now()
+        })
+
+        # Update risk manager
+        self.risk.close_position(pos["ticker"], net_pnl)
+
+        # Clear position and reset peak tracking
+        self.current_position = None
+        self.peak_unrealized_pnl = 0.0
 
     def _check_settlement(self, market: BTC15MMarket, now_utc: datetime):
         """Check if current position should be settled"""

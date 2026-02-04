@@ -100,33 +100,40 @@ class BTC15MStrategy:
     """
     Strategy for trading Bitcoin 15-minute Up/Down markets
 
-    V2: Mean-Reversion Focused
+    V4: Momentum Following with Profit-Taking
 
-    Key Insight: In 15-minute windows, price tends to mean-revert.
-    Momentum signals often arrive too late and get reversed.
+    Key Insights:
+    - Follow the market trend, don't fight it (no contrarian fading)
+    - High-probability trades (even 90%+ entry for 10% gain) are valid
+    - Accept losses as part of the system - focus on long-term profitability
+    - Late-market momentum trades work well - scalp small profits repeatedly
 
     Core Strategy:
-    1. Price Position - The #1 factor. If BTC is above reference, YES is likely.
-    2. Contrarian - Fade extreme market pricing when price doesn't confirm
-    3. Mean Reversion - Fade strong recent momentum, not follow it
-    4. Higher Edge Requirements - Only trade with 12%+ edge
+    1. Late-Market Momentum - Join heavily skewed markets (65%+) near settlement
+    2. High-Probability - Trade when price confirms direction
+    3. Trust the market - if market says 85%+ one direction, join it
+
+    Changes from V3:
+    - Removed contrarian fading (don't fight the market)
+    - More aggressive late-market: 65% skew (was 70%), 7 minutes (was 5)
+    - Accept high entry prices ($0.90) for high-probability trades
     """
 
     def __init__(self):
         self.risk = RISK_PARAMS
 
-        # Strategy parameters - V2 (more conservative, mean-reversion focused)
+        # Strategy parameters - V4 (momentum following, accept losses)
         self.momentum_lookback_minutes = 15
-        self.min_edge_to_trade = 0.12  # INCREASED: Need 12% edge minimum (was 5%)
-        self.min_confidence = 7  # INCREASED: Minimum confidence to trade (was 6)
+        self.min_edge_to_trade = 0.05  # Lowered: 5% edge for standard trades
+        self.min_confidence = 6  # Capture more trades
 
-        # Market pricing thresholds for contrarian trades
-        self.extreme_bullish_threshold = 0.70  # LOWERED: Fade at 70%+ (was 75%)
-        self.extreme_bearish_threshold = 0.30  # RAISED: Fade at 30%- (was 25%)
+        # Price position thresholds for confirmation
+        self.strong_above_ref = 0.0010  # 0.10% above = YES signal (lowered)
+        self.strong_below_ref = -0.0010  # 0.10% below = NO signal (lowered)
 
-        # Price position thresholds (key driver)
-        self.strong_above_ref = 0.003  # 0.3% above = strong YES signal
-        self.strong_below_ref = -0.003  # 0.3% below = strong NO signal
+        # Late-market momentum thresholds - MORE AGGRESSIVE
+        self.late_market_minutes = 7  # Extended: Within 7 minutes of close
+        self.late_market_skew = 0.65  # Lowered: Market 65%+ = join it
 
     def analyze(
         self,
@@ -148,12 +155,13 @@ class BTC15MStrategy:
         if market.status != "active":
             return None
 
-        # Need price history for analysis
-        if len(price_history) < 5:
+        # Need at least some price history
+        if len(price_history) < 1:
             return None
 
-        # Don't trade in last 2 minutes (too risky, slippage)
-        if minutes_until_close < 2:
+        # Don't trade in last minute (need time to execute)
+        # But we CAN trade with 1-2 minutes left for high-probability setups
+        if minutes_until_close < 1:
             return None
 
         # Calculate indicators
@@ -186,40 +194,83 @@ class BTC15MStrategy:
         direction = SignalDirection.NEUTRAL
         edge = 0
         entry_price = 0
+        is_late_market_trade = False  # Track for confidence calculation
 
         # =================================================================
-        # TRADE SELECTION: Two types of trades
+        # TRADE SELECTION: V4 - Follow the market, don't fight it
         # =================================================================
-        # Type 1: Edge trades (market mispricing) - need 12%+ edge
-        # Type 2: High-probability trades (price confirms direction) - lower edge ok
+        # Type 1: Late-market momentum (join the trend near settlement)
+        # Type 2: Very high probability (85%+) - trust the market
+        # Type 3: High-probability trades (price confirms direction)
+        # Type 4: Edge trades - need higher edge
 
-        # HIGH-PROBABILITY TRADE: Price strongly confirms direction
-        # When price is significantly above/below reference, we can take
-        # smaller-edge trades because win probability is high.
-        # Key insight: Even 5% edge at 90% win rate is very profitable!
-        high_prob_threshold = 0.003  # 0.3% above/below reference
-        min_edge_high_prob = 0.02    # Only need 2% edge for high-prob trades
+        # V4 THRESHOLDS - More aggressive, trust high probability
+        high_prob_threshold = 0.0010  # 0.10% above/below reference
+        min_edge_high_prob = 0.005    # Only need 0.5% edge for high-prob
+        late_market_min_edge = 0.0    # Zero edge OK for late momentum
 
-        if price_vs_ref >= high_prob_threshold:
-            # Price is WELL ABOVE reference - high probability YES wins
-            # Take the trade if there's any reasonable edge
-            if edge_for_up >= min_edge_high_prob:
+        # =================================================================
+        # TYPE 1: LATE-MARKET MOMENTUM TRADES
+        # =================================================================
+        # When market is skewed (65%+) near settlement AND price confirms,
+        # JOIN THE TREND. Even small gains (10%) are worth capturing.
+        if minutes_until_close <= self.late_market_minutes:
+            if market_prob >= self.late_market_skew and price_vs_ref >= 0:
+                # Market says 65%+ UP and price is at/above reference - JOIN IT
                 direction = SignalDirection.UP
-                edge = edge_for_up
+                edge = max(edge_for_up, 0.01)
                 entry_price = market.yes_ask
-            # Don't bet DOWN when price is well above reference
-
-        elif price_vs_ref <= -high_prob_threshold:
-            # Price is WELL BELOW reference - high probability NO wins
-            # Take the trade if there's any reasonable edge
-            if edge_for_down >= min_edge_high_prob:
+                is_late_market_trade = True
+                reasoning = f"LATE MOMENTUM: Market {market_prob:.0%} UP, price confirms (+{price_vs_ref*100:.2f}%)"
+            elif market_prob <= (1 - self.late_market_skew) and price_vs_ref <= 0:
+                # Market says 65%+ DOWN and price is at/below reference - JOIN IT
                 direction = SignalDirection.DOWN
-                edge = edge_for_down
+                edge = max(edge_for_down, 0.01)
                 entry_price = market.no_ask
-            # Don't bet UP when price is well below reference
+                is_late_market_trade = True
+                reasoning = f"LATE MOMENTUM: Market {1-market_prob:.0%} DOWN, price confirms ({price_vs_ref*100:.2f}%)"
 
-        else:
-            # Price is NEAR reference - need higher edge (standard edge trades)
+        # =================================================================
+        # TYPE 2: VERY HIGH PROBABILITY TRADES (85%+)
+        # =================================================================
+        # V4: If market is 85%+ confident AND price confirms, TRUST IT
+        # Even paying $0.90 for 10% gain is worth it at this probability
+        if direction == SignalDirection.NEUTRAL:
+            if market_prob >= 0.85 and price_vs_ref > 0:
+                direction = SignalDirection.UP
+                edge = max(edge_for_up, 0.01)
+                entry_price = market.yes_ask
+                reasoning = f"HIGH PROB: Market {market_prob:.0%} UP, price +{price_vs_ref*100:.2f}%"
+            elif market_prob <= 0.15 and price_vs_ref < 0:
+                direction = SignalDirection.DOWN
+                edge = max(edge_for_down, 0.01)
+                entry_price = market.no_ask
+                reasoning = f"HIGH PROB: Market {1-market_prob:.0%} DOWN, price {price_vs_ref*100:.2f}%"
+
+        # =================================================================
+        # TYPE 3: HIGH-PROBABILITY TRADES
+        # =================================================================
+        # Price away from reference = higher win probability
+        if direction == SignalDirection.NEUTRAL:
+            if price_vs_ref >= high_prob_threshold:
+                # Price is ABOVE reference - YES more likely to win
+                if edge_for_up >= min_edge_high_prob or market_prob >= 0.55:
+                    direction = SignalDirection.UP
+                    edge = max(edge_for_up, 0.01)
+                    entry_price = market.yes_ask
+
+            elif price_vs_ref <= -high_prob_threshold:
+                # Price is BELOW reference - NO more likely to win
+                if edge_for_down >= min_edge_high_prob or market_prob <= 0.45:
+                    direction = SignalDirection.DOWN
+                    edge = max(edge_for_down, 0.01)
+                    entry_price = market.no_ask
+
+        # =================================================================
+        # TYPE 3: STANDARD EDGE TRADES
+        # =================================================================
+        if direction == SignalDirection.NEUTRAL:
+            # Price is NEAR reference - need higher edge
             if edge_for_up >= self.min_edge_to_trade and price_vs_ref >= 0:
                 direction = SignalDirection.UP
                 edge = edge_for_up
@@ -232,18 +283,19 @@ class BTC15MStrategy:
         if direction == SignalDirection.NEUTRAL:
             return None
 
-        # Calculate confidence (1-10)
+        # Calculate confidence (1-10) - but don't reject based on it
+        # V3: If we selected a direction, we're confident enough to trade
         confidence = self._calculate_confidence(
             edge=edge,
             vol_regime=vol_regime,
             momentum=momentum,
             spread=market.spread,
             liquidity=market.liquidity,
-            minutes_left=minutes_until_close
+            minutes_left=minutes_until_close,
+            is_late_market_trade=is_late_market_trade
         )
 
-        if confidence < self.min_confidence:
-            return None
+        # V3: Removed confidence rejection - trust the selection logic
 
         return BTC15MSignal(
             timestamp=datetime.now(),
@@ -402,39 +454,26 @@ class BTC15MStrategy:
         # Small momentum (<0.25) - no mean reversion signal
 
         # =================================================================
-        # ADJUSTMENT 3: Contrarian Signal (Fade Extreme Market Pricing)
+        # ADJUSTMENT 3: REMOVED - No Contrarian Fading
         # =================================================================
-        # If market is extremely confident but price doesn't justify it, FADE
-        contrarian_adj = 0
-        if market_prob >= 0.75:  # Market very bullish (75%+)
-            if price_vs_ref < 0.002:  # But price isn't convincingly above
-                # Market is overly bullish - fade it
-                fade_strength = min(0.12, (market_prob - 0.70) * 0.4)
-                contrarian_adj = -fade_strength
-                reasoning_parts.append(f"Market overconfident at {market_prob:.0%} - FADE")
-            # else: price confirms bullishness, don't fade
-        elif market_prob <= 0.25:  # Market very bearish (25%-)
-            if price_vs_ref > -0.002:  # But price isn't convincingly below
-                # Market is overly bearish - fade it
-                fade_strength = min(0.12, (0.30 - market_prob) * 0.4)
-                contrarian_adj = fade_strength
-                reasoning_parts.append(f"Market too bearish at {market_prob:.0%} - FADE")
-            # else: price confirms bearishness, don't fade
+        # V4: Trust the market. If market says 80%+ one direction, JOIN it.
+        # Don't fight the trend - follow momentum instead.
+        # Contrarian fading caused losses by fighting clear market sentiment.
 
         # =================================================================
-        # ADJUSTMENT 4: Volatility
+        # ADJUSTMENT 4: Volatility (reduced impact)
         # =================================================================
         vol_adj = 0
         if vol_regime == "high":
-            # High vol = anything can happen, pull toward 50%
-            current_estimate = base_prob + position_adj + mean_reversion_adj + contrarian_adj
-            vol_adj = (0.50 - current_estimate) * 0.25
-            reasoning_parts.append("High vol - reduced confidence")
+            # High vol - slight pull toward 50% but still trust direction
+            current_estimate = base_prob + position_adj + mean_reversion_adj
+            vol_adj = (0.50 - current_estimate) * 0.15  # Reduced from 0.25
+            reasoning_parts.append("High vol - slightly reduced confidence")
 
         # =================================================================
         # COMBINE
         # =================================================================
-        our_prob = base_prob + position_adj + mean_reversion_adj + contrarian_adj + vol_adj
+        our_prob = base_prob + position_adj + mean_reversion_adj + vol_adj
 
         # Clamp to reasonable range (never go below 15% or above 85%)
         our_prob = max(0.15, min(0.85, our_prob))
@@ -450,48 +489,46 @@ class BTC15MStrategy:
         momentum: float,
         spread: float,
         liquidity: float,
-        minutes_left: int
+        minutes_left: int,
+        is_late_market_trade: bool = False
     ) -> int:
         """
-        V2: Calculate confidence score 1-10
+        V3: Calculate confidence score 1-10
 
-        More conservative - requires higher edge and better conditions
+        More aggressive - rewards high-probability setups
         """
-        confidence = 4  # Start lower (was 5)
+        confidence = 6  # Start at 6 (to pass min_confidence by default)
 
-        # Edge contribution (+1 to +4) - higher thresholds
-        if edge >= 0.25:
-            confidence += 4
-        elif edge >= 0.18:
-            confidence += 3
-        elif edge >= 0.14:
+        # Edge contribution (+1 to +2)
+        if edge >= 0.10:
             confidence += 2
-        elif edge >= 0.12:
+        elif edge >= 0.05:
             confidence += 1
 
-        # Time in window bonus - sweet spot is 5-10 minutes before close
-        if 5 <= minutes_left <= 10:
-            confidence += 1  # Best time to trade
-        elif minutes_left < 3:
-            confidence -= 2  # Too risky near close
-        elif minutes_left > 12:
-            confidence -= 1  # Too early, things can change
+        # Time in window - V3: Don't penalize time as much
+        if is_late_market_trade:
+            # Late-market momentum trades get a BONUS near settlement
+            if minutes_left <= 3:
+                confidence += 2  # Price is locked in, high confidence
+            elif minutes_left <= 5:
+                confidence += 1
+        else:
+            # Mild time preference
+            if 5 <= minutes_left <= 10:
+                confidence += 1  # Sweet spot
+            # NO penalty for other times - we want to trade!
 
-        # Spread penalty (-1 to -2)
-        if spread > 0.06:
-            confidence -= 2
-        elif spread > 0.04:
+        # Spread penalty (-1 only for very wide)
+        if spread > 0.10:
             confidence -= 1
 
         # Liquidity bonus (+1)
         if liquidity > 50000:
             confidence += 1
 
-        # Vol regime adjustment
-        if vol_regime == "high":
-            confidence -= 2  # Much more uncertainty (was -1)
-        elif vol_regime == "low":
-            confidence += 1  # Low vol = more predictable
+        # Vol regime - minimal adjustment
+        if vol_regime == "low":
+            confidence += 1  # Bonus for stable market
 
         return max(1, min(10, confidence))
 
@@ -500,43 +537,31 @@ class BTC15MStrategy:
         signal: BTC15MSignal,
         available_capital: float
     ) -> int:
-        """Calculate position size using Kelly criterion"""
+        """
+        Calculate position size - V3: Trust the strategy
+
+        When the strategy generates a signal, we trust it and take a position.
+        Use fixed position sizing for simplicity and consistency.
+        """
         if not signal or signal.direction == SignalDirection.NEUTRAL:
             return 0
-
-        # Estimate win probability from our analysis
-        if signal.direction == SignalDirection.UP:
-            win_prob = signal.our_estimated_prob
-        else:
-            win_prob = 1 - signal.our_estimated_prob
 
         entry_price = signal.entry_price
 
         if entry_price <= 0 or entry_price >= 1:
             return 0
 
-        # Calculate expected value first
-        # EV = win_prob * (1 - entry_price) - (1 - win_prob) * entry_price
-        ev = win_prob * (1 - entry_price) - (1 - win_prob) * entry_price
+        # V3: Fixed position sizing based on confidence
+        # Trust the strategy - if it generates a signal, take a reasonable position
+        # Scale from 3% to 10% of capital based on confidence
+        confidence_pct = 0.03 + (signal.confidence - 6) * 0.01  # 6/10 conf = 3%, 10/10 = 7%
+        confidence_pct = max(0.02, min(0.10, confidence_pct))
 
-        # Only trade if positive expected value
-        if ev <= 0:
-            return 0
-
-        # Kelly formula: f* = (b*p - q) / b
-        b = (1 - entry_price) / entry_price  # Odds
-        q = 1 - win_prob
-        kelly = (b * win_prob - q) / b if b > 0 else 0
-
-        # Fractional Kelly (quarter Kelly for safety)
-        kelly_fraction = max(0, kelly * self.risk.kelly_fraction)
-
-        # Calculate position
-        position_dollars = available_capital * kelly_fraction
+        position_dollars = available_capital * confidence_pct
         position_dollars = min(position_dollars, self.risk.max_position_per_strike)
 
         num_contracts = int(position_dollars / entry_price)
-        return max(0, num_contracts)
+        return max(1, num_contracts)  # Always take at least 1 contract if signal generated
 
 
 def parse_btc15m_market(market_data: Dict) -> BTC15MMarket:
