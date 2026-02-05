@@ -349,6 +349,197 @@ class DataAnalyzer:
             }
         }
 
+    def analyze_transaction_costs(self) -> Dict:
+        """
+        Analyze realistic transaction costs that would eat into any edge.
+
+        Kalshi costs:
+        - Fee: ~1% on winnings (capped at $0.99/contract on KXBTC)
+        - Spread: Must cross bid-ask spread to enter/exit
+
+        This is CRITICAL - any edge must exceed transaction costs to be profitable.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT
+                s.yes_bid,
+                s.yes_ask,
+                s.spread,
+                s.implied_prob,
+                m.settled_up
+            FROM snapshots s
+            JOIN markets m ON s.market_id = m.id
+            WHERE m.settled = 1
+            AND s.yes_bid IS NOT NULL
+            AND s.yes_ask IS NOT NULL
+            AND s.minutes_left BETWEEN 1 AND 10
+        """)
+
+        rows = cursor.fetchall()
+        conn.close()
+
+        if not rows:
+            return {"error": "No data with bid/ask prices"}
+
+        # Calculate average spread (cost of entry)
+        spreads = [r[2] for r in rows if r[2] is not None]
+        avg_spread = sum(spreads) / len(spreads) if spreads else 0
+
+        # Simulate realistic trading with costs
+        # Assume: Buy at ASK, contract settles to $1 (win) or $0 (lose)
+        # Fee: 1% of profit on wins
+
+        simulated_trades = []
+        for yes_bid, yes_ask, spread, implied_prob, settled_up in rows:
+            if yes_ask is None or implied_prob is None:
+                continue
+
+            # YES trade simulation (buy YES at ask)
+            entry_price = yes_ask
+            if settled_up:
+                # Won: payout is $1, profit = 1 - entry_price
+                gross_profit = 1.0 - entry_price
+                fee = min(gross_profit * 0.01, 0.0099)  # 1% capped at ~1 cent
+                net_profit = gross_profit - fee
+            else:
+                # Lost: lose entire entry
+                net_profit = -entry_price
+
+            expected_value_yes = (implied_prob * (1.0 - entry_price - 0.01)) + ((1 - implied_prob) * -entry_price)
+
+            # NO trade simulation (buy NO at 1-yes_bid, i.e., sell YES at bid)
+            no_entry = 1.0 - yes_bid if yes_bid else None
+            if no_entry and no_entry < 1.0:
+                if not settled_up:
+                    gross_profit = 1.0 - no_entry
+                    fee = min(gross_profit * 0.01, 0.0099)
+                    net_profit_no = gross_profit - fee
+                else:
+                    net_profit_no = -no_entry
+
+                expected_value_no = ((1 - implied_prob) * (1.0 - no_entry - 0.01)) + (implied_prob * -no_entry)
+            else:
+                net_profit_no = None
+                expected_value_no = None
+
+            simulated_trades.append({
+                "spread": spread,
+                "yes_ev": expected_value_yes,
+                "no_ev": expected_value_no
+            })
+
+        # Calculate breakeven win rate given typical entry prices
+        # If avg entry is $0.70, need to win > 70% + fees to profit
+        avg_yes_ask = sum(r[1] for r in rows if r[1]) / len([r for r in rows if r[1]])
+        breakeven_rate = avg_yes_ask + 0.01  # Entry + 1% fee
+
+        return {
+            "avg_spread_cents": avg_spread * 100 if avg_spread else 0,
+            "avg_spread_pct": avg_spread * 100,  # As percentage points
+            "kalshi_fee_pct": 1.0,
+            "total_cost_pct": (avg_spread + 0.01) * 100,
+            "avg_entry_price": avg_yes_ask,
+            "breakeven_win_rate": breakeven_rate,
+            "sample_count": len(simulated_trades),
+            "note": "Any strategy must achieve win_rate > breakeven to be profitable"
+        }
+
+    def calculate_net_expected_value(self) -> List[Dict]:
+        """
+        Calculate NET expected value after costs for different scenarios.
+
+        This is what Simons would look at - not gross edge, but NET edge after ALL costs.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT
+                s.price_vs_ref,
+                s.minutes_left,
+                s.yes_ask,
+                s.no_ask,
+                s.implied_prob,
+                m.settled_up
+            FROM snapshots s
+            JOIN markets m ON s.market_id = m.id
+            WHERE m.settled = 1
+            AND s.yes_ask IS NOT NULL
+        """)
+
+        rows = cursor.fetchall()
+        conn.close()
+
+        # Group by scenario and calculate net EV
+        scenarios = {}
+
+        for price_vs_ref, minutes_left, yes_ask, no_ask, implied_prob, settled_up in rows:
+            if price_vs_ref is None or yes_ask is None:
+                continue
+
+            # Categorize scenario
+            if price_vs_ref >= 0.002:
+                price_cat = "bullish"
+                should_buy_yes = True
+            elif price_vs_ref <= -0.002:
+                price_cat = "bearish"
+                should_buy_yes = False
+            else:
+                continue  # Skip neutral
+
+            if minutes_left > 5:
+                time_cat = "early"
+            else:
+                time_cat = "late"
+
+            key = f"{price_cat}_{time_cat}"
+
+            if key not in scenarios:
+                scenarios[key] = {"trades": [], "wins": 0, "total": 0}
+
+            # Calculate actual P&L for this trade
+            if should_buy_yes:
+                entry = yes_ask
+                won = settled_up == 1
+            else:
+                entry = 1.0 - (1.0 - yes_ask) if no_ask is None else no_ask
+                won = settled_up == 0
+
+            if won:
+                gross = 1.0 - entry
+                fee = min(gross * 0.01, 0.0099)
+                net_pnl = gross - fee
+            else:
+                net_pnl = -entry
+
+            scenarios[key]["trades"].append(net_pnl)
+            scenarios[key]["total"] += 1
+            if won:
+                scenarios[key]["wins"] += 1
+
+        # Calculate results
+        results = []
+        for scenario, data in scenarios.items():
+            if data["total"] < 5:
+                continue
+
+            avg_pnl = sum(data["trades"]) / len(data["trades"])
+            win_rate = data["wins"] / data["total"]
+            total_pnl = sum(data["trades"])
+
+            results.append({
+                "scenario": scenario,
+                "trades": data["total"],
+                "win_rate": win_rate,
+                "avg_net_pnl": avg_pnl,
+                "total_net_pnl": total_pnl,
+                "profitable": avg_pnl > 0
+            })
+
+        return sorted(results, key=lambda x: -x["avg_net_pnl"])
+
     def print_full_report(self):
         """Print comprehensive analysis report"""
         print("=" * 70)
@@ -420,6 +611,43 @@ class DataAnalyzer:
         print(f"  {best['yes_trades']['total']} samples, {best['yes_trades']['win_rate']:.1%} win rate")
         print(f"NO trades (price >0.2% below, prob <40%):")
         print(f"  {best['no_trades']['total']} samples, {best['no_trades']['win_rate']:.1%} win rate")
+
+        # Transaction cost analysis (CRITICAL)
+        print(f"\n## TRANSACTION COST REALITY CHECK")
+        print("-" * 70)
+
+        costs = self.analyze_transaction_costs()
+        if "error" not in costs:
+            print(f"Average bid-ask spread: {costs['avg_spread_cents']:.1f}¢ ({costs['avg_spread_pct']:.1f}%)")
+            print(f"Kalshi fee on wins: {costs['kalshi_fee_pct']:.1f}%")
+            print(f"Total round-trip cost: ~{costs['total_cost_pct']:.1f}%")
+            print(f"Average entry price: ${costs['avg_entry_price']:.2f}")
+            print(f"BREAKEVEN WIN RATE: {costs['breakeven_win_rate']:.1%}")
+            print(f"\n  ⚠️  Any strategy must beat {costs['breakeven_win_rate']:.1%} win rate to be profitable!")
+        else:
+            print(f"  {costs['error']}")
+
+        # Net expected value by scenario
+        print(f"\n## NET EXPECTED VALUE BY SCENARIO (After Costs)")
+        print("-" * 70)
+        print(f"{'Scenario':<20} {'Trades':<10} {'Win Rate':<12} {'Avg Net P&L':<15} {'Profitable?':<12}")
+        print("-" * 70)
+
+        net_ev = self.calculate_net_expected_value()
+        for row in net_ev:
+            profitable = "YES ✓" if row["profitable"] else "NO ✗"
+            print(
+                f"{row['scenario']:<20} {row['trades']:<10} "
+                f"{row['win_rate']:.1%}        ${row['avg_net_pnl']:+.3f}         {profitable}"
+            )
+
+        if net_ev:
+            profitable_scenarios = [r for r in net_ev if r["profitable"]]
+            if not profitable_scenarios:
+                print(f"\n  ⚠️  NO SCENARIOS ARE PROFITABLE AFTER COSTS!")
+                print(f"      This is the reality check. Don't trade until you find positive EV.")
+            else:
+                print(f"\n  Found {len(profitable_scenarios)} profitable scenario(s) after costs.")
 
         print("\n" + "=" * 70)
 

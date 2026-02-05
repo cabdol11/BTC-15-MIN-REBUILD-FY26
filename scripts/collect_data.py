@@ -53,6 +53,7 @@ class DataCollector:
         # Track current market
         self.current_market_id: Optional[int] = None
         self.current_ticker: Optional[str] = None
+        self.current_reference_price: Optional[float] = None
 
     def _init_db(self):
         """Initialize SQLite database with schema"""
@@ -263,18 +264,19 @@ class DataCollector:
                 # Check for market transition
                 if self.current_ticker != market.ticker:
                     # New market - check if previous market settled
-                    if self.current_market_id and self.current_ticker:
-                        # Record settlement of previous market
+                    if self.current_market_id and self.current_ticker and self.current_reference_price:
+                        # Record settlement of previous market using STORED reference price
                         print(f"\n  [Market {self.current_ticker} settled]")
                         self._record_settlement(
                             self.current_market_id,
                             btc_price,
-                            market.reference_price  # Note: this is new market's ref, need to fix
+                            self.current_reference_price
                         )
 
                     # Start tracking new market
                     self.current_ticker = market.ticker
                     self.current_market_id = self._get_or_create_market(market)
+                    self.current_reference_price = market.reference_price
                     print(f"\n  [New market: {market.ticker}, ref=${market.reference_price:,.2f}]")
 
                 # Record snapshot
