@@ -15,12 +15,83 @@ Usage:
 """
 import argparse
 import sqlite3
+import math
 from datetime import datetime
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+
+def wilson_confidence_interval(wins: int, n: int, confidence: float = 0.95) -> Tuple[float, float]:
+    """
+    Calculate Wilson score confidence interval for a proportion.
+
+    More accurate than normal approximation for small samples or extreme proportions.
+    This is what Simons would use - not naive win_rate ± some arbitrary margin.
+
+    Returns (lower_bound, upper_bound) for the true win rate.
+    """
+    if n == 0:
+        return (0.0, 1.0)
+
+    # Z-score for confidence level (1.96 for 95%)
+    z = 1.96 if confidence == 0.95 else 1.645 if confidence == 0.90 else 2.576
+
+    p_hat = wins / n
+
+    denominator = 1 + z**2 / n
+    center = (p_hat + z**2 / (2*n)) / denominator
+    margin = (z / denominator) * math.sqrt(p_hat * (1 - p_hat) / n + z**2 / (4 * n**2))
+
+    return (max(0, center - margin), min(1, center + margin))
+
+
+def is_statistically_significant(wins: int, n: int, null_rate: float = 0.5, confidence: float = 0.95) -> Tuple[bool, str]:
+    """
+    Test if observed win rate is statistically significantly different from null hypothesis.
+
+    Args:
+        wins: Number of successes
+        n: Total trials
+        null_rate: The rate we're testing against (e.g., 0.5 for random, or market implied prob)
+        confidence: Confidence level (0.95 = 95%)
+
+    Returns:
+        (is_significant, explanation)
+    """
+    if n < 10:
+        return (False, f"Need more data (n={n}, min=10)")
+
+    lower, upper = wilson_confidence_interval(wins, n, confidence)
+    observed_rate = wins / n
+
+    if null_rate < lower:
+        return (True, f"Significantly BETTER than {null_rate:.1%} (95% CI: {lower:.1%}-{upper:.1%})")
+    elif null_rate > upper:
+        return (True, f"Significantly WORSE than {null_rate:.1%} (95% CI: {lower:.1%}-{upper:.1%})")
+    else:
+        return (False, f"Not significant (95% CI: {lower:.1%}-{upper:.1%} includes {null_rate:.1%})")
+
+
+def min_samples_for_significance(observed_rate: float, null_rate: float = 0.5) -> int:
+    """
+    Estimate minimum samples needed to confirm an edge is real.
+
+    Rule of thumb: need enough samples that the confidence interval
+    doesn't overlap with the null rate.
+    """
+    if abs(observed_rate - null_rate) < 0.01:
+        return 10000  # Very small edge needs huge sample
+
+    # Rough approximation using normal distribution
+    z = 1.96
+    effect_size = abs(observed_rate - null_rate)
+    variance = observed_rate * (1 - observed_rate)
+
+    n_needed = int((z**2 * variance) / (effect_size**2)) + 1
+    return max(30, min(n_needed, 10000))
 
 
 class DataAnalyzer:
@@ -602,15 +673,41 @@ class DataAnalyzer:
                     f"(edge vs random: {row['edge_vs_random']:+.1%})"
                 )
 
-        # Best entry conditions
-        print(f"\n## POTENTIAL EDGE CONDITIONS")
+        # Best entry conditions with STATISTICAL SIGNIFICANCE
+        print(f"\n## POTENTIAL EDGE CONDITIONS (with Statistical Testing)")
         print("-" * 70)
 
         best = self.find_best_entry_conditions()
+
+        # YES trades
+        yes_n = best['yes_trades']['total']
+        yes_wins = best['yes_trades']['wins']
+        yes_rate = best['yes_trades']['win_rate']
         print(f"YES trades (price >0.2% above, prob >60%):")
-        print(f"  {best['yes_trades']['total']} samples, {best['yes_trades']['win_rate']:.1%} win rate")
-        print(f"NO trades (price >0.2% below, prob <40%):")
-        print(f"  {best['no_trades']['total']} samples, {best['no_trades']['win_rate']:.1%} win rate")
+        print(f"  {yes_n} samples, {yes_rate:.1%} win rate")
+        if yes_n > 0:
+            yes_sig, yes_reason = is_statistically_significant(yes_wins, yes_n, 0.5)
+            lower, upper = wilson_confidence_interval(yes_wins, yes_n)
+            print(f"  95% Confidence Interval: {lower:.1%} - {upper:.1%}")
+            print(f"  vs 50% baseline: {yes_reason}")
+            if not yes_sig and yes_n < min_samples_for_significance(yes_rate, 0.5):
+                needed = min_samples_for_significance(yes_rate, 0.5)
+                print(f"  Need ~{needed} samples to confirm this edge is real")
+
+        # NO trades
+        no_n = best['no_trades']['total']
+        no_wins = best['no_trades']['wins']
+        no_rate = best['no_trades']['win_rate']
+        print(f"\nNO trades (price >0.2% below, prob <40%):")
+        print(f"  {no_n} samples, {no_rate:.1%} win rate")
+        if no_n > 0:
+            no_sig, no_reason = is_statistically_significant(no_wins, no_n, 0.5)
+            lower, upper = wilson_confidence_interval(no_wins, no_n)
+            print(f"  95% Confidence Interval: {lower:.1%} - {upper:.1%}")
+            print(f"  vs 50% baseline: {no_reason}")
+            if not no_sig and no_n < min_samples_for_significance(no_rate, 0.5):
+                needed = min_samples_for_significance(no_rate, 0.5)
+                print(f"  Need ~{needed} samples to confirm this edge is real")
 
         # Transaction cost analysis (CRITICAL)
         print(f"\n## TRANSACTION COST REALITY CHECK")
