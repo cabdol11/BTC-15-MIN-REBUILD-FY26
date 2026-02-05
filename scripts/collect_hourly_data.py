@@ -355,14 +355,32 @@ class HourlyDataCollector:
                     continue
 
                 # Get active events
-                events = self.market_client.get_active_events(limit=2)
+                events = self.market_client.get_active_events(limit=5)
                 if not events:
                     print(f"[{now.strftime('%H:%M:%S')}] No active KXBTCD events")
                     time.sleep(interval)
                     continue
 
-                # Process nearest event (soonest to settle)
-                event = events[0]
+                # Sort events by close_time to get soonest first
+                # Need to get close_time from markets since events don't have it
+                events_with_close = []
+                for evt in events:
+                    evt_ticker = evt.get("event_ticker")
+                    markets = self.market_client.get_markets_for_event(evt_ticker)
+                    if markets and markets[0].get("close_time"):
+                        evt["close_time"] = markets[0]["close_time"]
+                        events_with_close.append(evt)
+
+                if not events_with_close:
+                    print(f"[{now.strftime('%H:%M:%S')}] No events with close times")
+                    time.sleep(interval)
+                    continue
+
+                # Sort by close time (soonest first)
+                events_with_close.sort(key=lambda e: e.get("close_time", "9999"))
+
+                # Process soonest event
+                event = events_with_close[0]
                 event_ticker = event.get("event_ticker")
 
                 # Check for event transition
