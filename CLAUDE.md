@@ -1,212 +1,319 @@
-# CLAUDE.md - Strategy Development Notes
+# CLAUDE.md - Kalshi Crypto Trading System
+
+## Guiding Philosophy: Jim Simons & Renaissance Technologies
+
+> "We don't override the models." - Jim Simons
+
+This project follows the quantitative principles that made Renaissance Technologies the most successful hedge fund in history:
+
+### Core Principles
+
+1. **Data First, Always**
+   - Never trade on heuristics or intuition alone
+   - Every strategy must be backed by statistical evidence
+   - Collect more data than you think you need
+
+2. **Transaction Costs Are Everything**
+   - Gross edge means nothing if fees eat it all
+   - Model realistic execution: spreads, slippage, fees
+   - A "60% win rate" that loses money after costs is worthless
+
+3. **Statistical Significance or Nothing**
+   - A pattern on 20 samples is noise, not signal
+   - Use proper hypothesis testing (Wilson confidence intervals)
+   - Know how many samples you need to confirm an edge
+
+4. **Out-of-Sample Validation**
+   - In-sample results prove nothing
+   - Always hold out data for testing
+   - If it doesn't work out-of-sample, it doesn't work
+
+5. **Multi-Source Data**
+   - Single data sources have single points of failure
+   - Cross-validate with multiple sources
+   - Look for correlations others miss
+
+---
 
 ## Project Overview
-Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 
-## Strategy Evolution
+Kalshi cryptocurrency trading system targeting:
+- **KXBTC15M**: 15-minute Bitcoin up/down markets
+- **KXBTCD**: Hourly Bitcoin strike markets
 
-### V1-V2: Conservative Approach
-- Required high edge (12%+) to trade
-- Contrarian fading (bet against extreme market sentiment)
-- Result: Missed many profitable opportunities
+## Current Phase: Data Collection
 
-### V3: Aggressive High-Probability Capture
-- Lowered edge threshold to 0.5%
-- Added late-market momentum trades
-- Added profit-taking and loss-cutting logic
-- Result: Too aggressive with loss-cutting, exited positions too early
+**Status**: Gathering statistical evidence before deploying capital.
 
-### V4: Momentum Following
-- **Core Philosophy**: Follow the market, don't fight it. Accept losses as part of the system.
-- Added **10% pullback rule**: If was in profit and position moves 10%+ against entry, exit to protect gains
-- Added **position flip**: Can close losing position and immediately take opposite side if strong signal appears
+We learned the hard way that trading on untested heuristics leads to losses. Now we're doing it right.
 
-### V5-V6: Scalping Approach
-- Added stop loss (initially 5%, then widened to 12%)
-- Added trailing stop (activate at 5% profit, trail 3% behind peak)
-- Added min price distance filter (0.15% from reference to avoid choppy markets)
-- Added cool-down period (30s after stop loss before re-entry)
-- **Problem**: Stop losses too wide (12%) causing larger losses than gains
-- **Result**: Wins averaged +$4.82, losses averaged -$8.69 (unfavorable ratio)
+---
 
-### V7: Balanced Scalping
-- **Key Insight**: Winning trades need to be larger, losing trades need to be smaller
-- **Changes**:
-  1. **Tighter stop loss**: 8% (was 12%) - cut losses faster
-  2. **Fixed take profit**: 10% - lock in gains instead of waiting
-  3. **Position sizing by time**: 50% size when >5 min left, 100% when ≤5 min
-- **Result**: Much better win/loss ratio, reduced risk on early trades
+## Data Collection Infrastructure
 
-### V8: Filtered Strategy (Current)
-- **Key Insight**: Avoid bad markets entirely, not just bad entries. The 2100-00 "nightmare market" caused 5 consecutive stop losses due to price oscillating around reference.
-- **New Filters Added**:
-  1. **Choppiness Filter**: Detect oscillating markets using reference crosses, direction changes, and range/movement ratio. Skip when 2+ indicators agree.
-  2. **Volume Surge Detection**: Fetch 1-min candles from Coinbase, compare current volume to 30-min average. Adjust position size: +25% on surge (≥2x), -50% on low volume (<0.5x).
-  3. **Probability Stability Filter**: Track Kalshi probability history. Skip if swing >15% or 4+ direction reversals. Prevents trading flip-flopping markets.
-  4. **Prior Market Momentum**: Track how previous market settled. Boost +25% for momentum continuation (aligned with strong prior), reduce -25% for counter-trend trades.
-- **Result**: Successfully avoided chaotic markets (e.g., 2230-30 with 51% prob swing). Counter-trend sizing limited losses on adverse trades.
+### Active Collectors
 
-## Key Learnings from Paper Trading
+| Collector | Database | Interval | Purpose |
+|-----------|----------|----------|---------|
+| Enhanced 15-min | `data/enhanced_markets.db` | 10s | Primary strategy data |
+| Hourly Strikes | `data/hourly_markets.db` | 30s | Volatility/strike analysis |
 
-### What Works
-1. **Late-market momentum trades**: Joining heavily skewed markets (65%+) in the final 7 minutes works well. Scalping small profits repeatedly was profitable.
-2. **High-probability trades**: Buying at 85%+ probability (even $0.90 entry for 10% max profit) is valid when price confirms direction.
-3. **Profit-taking**: Taking profits when hitting 40-50% of max potential prevents gains from evaporating.
-4. **Trusting the market**: When market shows 80%+ in one direction and price confirms, join it.
+### Data Points Captured (Simons-Grade)
 
-### What Doesn't Work
-1. **Contrarian fading**: Betting against market sentiment when price doesn't strongly confirm caused losses (e.g., buying YES when market shows 30% UP).
-2. **Aggressive loss-cutting**: Cutting losses when market moved against us sometimes exited positions that would have recovered.
-3. **Fighting late swings**: Final-minute price spikes happen - losses are inevitable, don't avoid all late trades to prevent them.
+#### Multi-Exchange BTC Prices (BRTI Approximation)
+Kalshi settles on CF Benchmarks BRTI, which aggregates multiple exchanges. We capture:
+- Coinbase, Kraken, Bitstamp, Gemini prices
+- Median price (BRTI approximation)
+- Exchange spread (data quality metric)
 
-### Accepted Realities
-- **Losses are inevitable**: Focus on long-term profitability, not avoiding every loss
-- **Late swings happen**: A position can be winning all the way until the last minute and still lose
-- **Small profits add up**: Multiple $1-3 scalps are valuable
-- **Position flips are expensive but necessary**: Losing -$59 on a flip hurts, but recovering +$12 on the other side is better than losing the full position
+**Why it matters**: Single-exchange prices can diverge 0.1-0.2% from settlement price. This could cause systematic prediction errors.
 
-## Session Results (Feb 4, 2026)
+#### Funding Rates (Sentiment Signal)
+From Bybit/OKX perpetual futures:
+- Current funding rate
+- Funding sentiment (CROWDED_LONG, CROWDED_SHORT, NEUTRAL, BULLISH, BEARISH)
 
-### V6 Session (Earlier)
-Starting capital: $1,000 → $998.05 (-0.20%)
+**Why it matters**: High positive funding = crowded longs = potential reversal signal. This is proven alpha in crypto markets.
 
-| Trade | Position | Exit | P&L |
-|-------|----------|------|-----|
-| 80 NO @ $0.75 | Stop Loss @ $0.64 | -$8.80 |
-| 77 NO @ $0.77 | Stop Loss @ $0.63 | -$10.78 |
-| 67 NO @ $0.87 | Settlement WIN | +$8.24 |
-| 69 YES @ $0.85 | Trailing Stop | +$0.69 |
-| 60 YES @ $0.98 | Early Exit | +$0.60 |
-| 64 NO @ $0.77 | Trailing Stop | +$8.26 |
-| 54 NO @ $0.92 | Stop Loss | -$6.48 |
-| 56 NO @ $0.88 | Settlement WIN | +$6.33 |
+#### Cross-Asset Correlation
+- ETH price
+- ETH/BTC ratio
 
-**Problem**: 5 wins (+$24.12), 3 losses (-$26.06) = unfavorable ratio
+**Why it matters**: Does ETH lead BTC? Cross-asset signals may reveal hidden predictive power.
 
-### V7 Session (Latest)
-Starting capital: $1,000 → $1,015.36 (+1.54%)
+#### Time Context
+- Hour (UTC)
+- Trading session (ASIA 00-08, EUROPE 08-16, US 16-24)
+- Weekend flag
 
-| Trade | Position | Exit | P&L |
-|-------|----------|------|-----|
-| 68 NO @ $0.88 | **Take Profit** @ $0.98 (+11.4%) | +$6.75 |
-| 71 NO @ $0.99 | Settlement WIN | +$0.21 |
-| 38 YES @ $0.78 | Trailing Stop (50% sizing) | +$3.77 |
-| 54 YES @ $0.92 | Settlement WIN | +$3.94 |
+**Why it matters**: Markets behave differently by session. Pattern that works in US session may fail in Asia.
 
-**Result**: 5+ consecutive wins, 0 stop losses triggered
+#### Kalshi Market Data
+- YES/NO bid/ask prices
+- Implied probability
+- Spread
+- Volume
 
-### V8 Session (Evening, Feb 4, 2026)
-Starting capital: $1,000 → $992.44 (-0.76%)
+#### Higher Timeframe Momentum
+- 1-hour price change
+- 4-hour price change
+- HTF bias (UP/DOWN/NEUTRAL)
 
-| # | Position | Exit | P&L |
-|---|----------|------|-----|
-| 1 | 27 NO @ $0.99 | Settlement WIN | +$0.08 |
-| 2 | 19 YES @ $0.75 | Stop Loss | -$1.33 |
-| 3 | 15 YES @ $0.71 | Trailing Stop | +$0.15 |
-| 4 | 19 YES @ $0.75 | Stop Loss | -$1.14 |
-| 5 | 20 YES @ $0.73 | Stop Loss | -$5.20 |
-| 6 | 48 YES @ $0.92 | Settlement WIN | +$3.50 |
-| 7 | 30 NO @ $0.65 | Take Profit | +$2.38 |
-| 8 | 26 NO @ $0.76 | Stop Loss | -$2.60 |
-| 9 | 31 NO @ $0.63 | Stop Loss | -$3.41 |
+### Analysis Capabilities
 
-**V8 Filters in Action:**
-- **Prob Stability Filter**: Blocked 2230-30 market (51% prob swing) - avoided likely losses
-- **Counter-trend sizing**: Reduced position sizes on trades 2-5, limiting losses
-- **Choppiness filter**: Blocked multiple entries in oscillating markets
+```bash
+# Enhanced 15-minute analysis (Simons-grade)
+python scripts/analyze_enhanced_data.py
 
-### Key Learnings from V5-V8 Evolution
+# Hourly strike analysis
+python scripts/analyze_hourly_data.py
 
-**The Win/Loss Ratio Problem:**
-- V6 had larger losses than wins (avg loss -$8.69 vs avg win +$4.82)
-- Binary option prices swing 10-20% in seconds
-- 12% stop loss was too wide - often got jumped past
-
-**V7 Fixes That Worked:**
-1. **Tighter stop (8%)**: Cut losses faster before they grow
-2. **Fixed take profit (10%)**: Lock in gains instead of waiting for trailing stop
-3. **Position sizing by time**: 50% size on early trades reduces risk when volatility is higher
-
-**V8 Fixes That Worked:**
-1. **Choppiness filter**: Avoid markets where price oscillates around reference
-2. **Probability stability**: Skip flip-flopping markets (>15% swing or 4+ reversals)
-3. **Volume-based sizing**: Reduce size in low-volume (less conviction) periods
-4. **Prior momentum**: Reduce size on counter-trend trades, boost on continuation
-
-**Market Characteristics:**
-- Price within 0.15% of reference = choppy, directionless market (avoid)
-- Price 0.15%+ from reference = clearer direction signal
-- High-probability trades (>85%) should wait for final 5 minutes
-- Binary prices swing wildly near settlement - expect volatility
-- **Probability swings >15%** = uncertain market, skip entirely
-- **Low volume (<0.5x avg)** = reduced conviction, smaller positions
-
-## V8 Strategy Parameters (Current)
-
-### Entry Filters (must pass all)
-1. **Time window**: 1-13 minutes before settlement
-2. **Min price distance**: Price must be 0.15%+ from reference
-3. **Probability stability**: Market prob swing <15% and <4 reversals
-4. **Choppiness filter**: Not oscillating (based on ref crosses, direction changes, range/movement)
-5. **Cool-down**: 30s must pass after any stop loss
-
-### Entry Logic
-1. **Late-market momentum** (5 min window): Market 65%+ skewed AND price confirms direction
-2. **High-probability** (last 5 min only): Market 85%+ AND price confirms
-3. **Standard edge trades**: Price 0.15%+ from reference AND market leans same direction
-
-### Position Management
-- **Stop Loss**: 8% below entry
-- **Take Profit**: 10% above entry (fixed target)
-- **Trailing Stop**: Activates at 5% profit, trails 3% behind peak
-- **Near settlement**: Lock in any profit with <1 minute left
-
-### Position Sizing (Multiplicative)
-```
-final_size = base_size × time_mult × volume_mult × momentum_mult
+# Basic 15-minute analysis
+python scripts/analyze_data.py
 ```
 
-| Factor | Condition | Multiplier |
-|--------|-----------|------------|
-| **Time** | >5 min left | 50% |
-| **Time** | ≤5 min left | 100% |
-| **Volume** | Surge (≥2x avg) | +25% |
-| **Volume** | Low (<0.5x avg) | -50% |
-| **Momentum** | Aligned + strong (≥0.5%) | +25% |
-| **Momentum** | Aligned + moderate | +10% |
-| **Momentum** | Counter-trend + strong | -25% |
-| **Momentum** | Counter-trend + moderate | -10% |
+### What Analysis Shows
 
-### Risk Parameters
-- Max position per strike: $75
-- Min edge threshold: 0.5%
-- Trade window: 1-13 minutes before settlement
+1. **Win rates by scenario** - Price distance × time × session
+2. **Transaction cost reality check** - Breakeven win rate after fees
+3. **Statistical significance** - 95% confidence intervals on all metrics
+4. **Net expected value** - P&L AFTER all costs (the only number that matters)
+5. **Funding predictive power** - Do crowded positions predict reversals?
+6. **Session patterns** - ASIA vs EUROPE vs US
+7. **Exchange spread impact** - Does high spread = harder to predict?
 
-## Trade Examples
+---
 
-### Good Trade Pattern
-- Market: 85% DOWN, price -0.15% below reference
-- Entry: NO @ $0.85
-- Exit: Profit-take at $0.90 or settlement win
-- Result: +$0.05-$0.15 per contract
+## Strategy Evolution (Historical)
 
-### Risky But Valid Trade
-- Market: 90% DOWN, price -0.05% below reference
-- Entry: NO @ $0.90
-- Max profit: $0.10 per contract
-- Max loss: $0.90 per contract
-- Valid if: Price confirms direction, accept the risk/reward
+### V1-V8: Heuristic-Based Trading (Deprecated)
+
+We built increasingly complex rule-based strategies:
+- V1-V2: Conservative, high-edge requirements
+- V3-V4: Momentum following
+- V5-V6: Scalping with stops
+- V7: Balanced position sizing
+- V8: Market filters (choppiness, volume, probability stability)
+
+**Result**: Mixed results, no statistical foundation. We were gambling with fancy rules.
+
+### V8.1: Added Protections
+- Per-market loss limits
+- Min profit potential checks
+- HTF momentum alignment
+
+**Critical Realization**: All these rules were untested heuristics. We had no statistical evidence any of them actually worked.
+
+---
+
+## The Jim Simons Pivot (Feb 4, 2026)
+
+After evaluating our approach through Simons' lens, we identified fatal flaws:
+
+### What We Were Doing Wrong
+
+1. **No baseline measurement** - We didn't know the true win rate of our signals
+2. **No transaction cost modeling** - Ignored fees and spreads
+3. **No statistical testing** - Treated 20-sample patterns as reliable
+4. **Single price source** - Used Coinbase while Kalshi settles on BRTI
+5. **No cross-validation** - Never tested out-of-sample
+
+### What We're Doing Now
+
+1. **Collecting comprehensive data** before trading
+2. **Modeling all costs** - Kalshi fees (1% on wins), spreads
+3. **Requiring statistical significance** - Wilson confidence intervals
+4. **Multi-exchange prices** - Approximating BRTI settlement
+5. **Cross-asset data** - ETH, funding rates for additional signals
+
+---
+
+## Key Files
+
+### Data Collection
+- `src/data/market_data.py` - Enhanced multi-source data collection
+- `src/data/price_feed.py` - Basic price feeds and HTF momentum
+- `scripts/collect_enhanced_data.py` - Simons-grade 15-min collector
+- `scripts/collect_hourly_data.py` - Hourly strike collector
+
+### Analysis
+- `scripts/analyze_enhanced_data.py` - Comprehensive analysis with significance testing
+- `scripts/analyze_hourly_data.py` - Strike distance and volatility analysis
+- `scripts/analyze_data.py` - Basic analysis
+
+### Trading (On Hold)
+- `src/strategy/btc_15m.py` - Core strategy logic
+- `scripts/trade_btc_15m.py` - V8.1 trading script
+
+---
 
 ## Commands
-```bash
-# Paper trading
-python scripts/trade_btc_15m.py --capital 1000
 
-# Live trading (NOT YET IMPLEMENTED)
-python scripts/trade_btc_15m.py --live --capital 1000
+### Data Collection
+```bash
+# Start enhanced 15-minute collector
+python scripts/collect_enhanced_data.py --db data/enhanced_markets.db --interval 10
+
+# Start hourly strike collector
+python scripts/collect_hourly_data.py --db data/hourly_markets.db --interval 30
+
+# Both should run continuously to gather data
 ```
 
-## Files
-- `src/strategy/btc_15m.py` - Core strategy logic
-- `scripts/trade_btc_15m.py` - Trading script with profit-taking
-- `config/settings.py` - Risk parameters
+### Analysis
+```bash
+# Run after 50+ markets have settled
+python scripts/analyze_enhanced_data.py
+python scripts/analyze_hourly_data.py
+```
+
+### Trading (Only After Statistical Validation)
+```bash
+# Paper trading - DO NOT USE until analysis shows positive EV
+python scripts/trade_btc_15m.py --capital 1000
+```
+
+---
+
+## Milestones
+
+### Phase 1: Data Collection (Current)
+- [x] Build multi-exchange price feed
+- [x] Add funding rate collection
+- [x] Add ETH correlation data
+- [x] Add session/time context
+- [x] Build statistical analysis framework
+- [ ] Collect 50+ settled 15-min markets
+- [ ] Collect 100+ settled hourly strikes
+
+### Phase 2: Analysis
+- [ ] Identify statistically significant patterns
+- [ ] Calculate net EV after all costs
+- [ ] Find profitable scenarios (if any exist)
+- [ ] Validate out-of-sample
+
+### Phase 3: Paper Trading
+- [ ] Implement strategy based on proven patterns
+- [ ] Paper trade 100+ markets
+- [ ] Verify live results match backtest
+
+### Phase 4: Live Trading
+- [ ] Start with minimal capital ($100)
+- [ ] Scale only if results match expectations
+- [ ] Continuous monitoring and adjustment
+
+---
+
+## Important Lessons
+
+### From Paper Trading (V6-V8)
+- Binary prices swing 10-20% in seconds
+- Stop losses get jumped past
+- Kalshi spreads are 2-3 cents (2-3% on cheap contracts)
+- Volume varies wildly by time of day
+- Probability can swing 50%+ in final minutes
+
+### From Simons Analysis
+- **Gross edge ≠ Net edge** - Costs matter enormously
+- **Sample size matters** - 20 trades proves nothing
+- **Multiple data sources** - Don't trust single exchange
+- **Time context** - Sessions behave differently
+- **Sentiment data** - Funding rates have predictive value
+
+---
+
+## Risk Management Rules (For Future Trading)
+
+These rules apply once we have statistically validated strategies:
+
+1. **Never trade without positive expected value** - If analysis doesn't show profit after costs, don't trade
+2. **Respect confidence intervals** - If CI includes breakeven, edge isn't proven
+3. **Size by conviction** - Stronger statistical significance = larger position
+4. **Session-aware** - Only trade sessions where edge is proven
+5. **Daily loss limit** - Stop trading after X consecutive losses
+6. **Continuous validation** - Track live results vs expected, halt if divergent
+
+---
+
+## Database Schemas
+
+### enhanced_markets.db
+
+**markets table:**
+- Settlement outcome with multi-exchange prices
+- Tracks which exchange was closest to actual settlement
+
+**snapshots table:**
+- Multi-exchange BTC prices (coinbase, kraken, bitstamp, gemini, median, spread)
+- ETH price and ETH/BTC ratio
+- Funding rate and sentiment
+- Trading session and hour
+- Full Kalshi market data
+- HTF momentum
+
+### hourly_markets.db
+
+**events table:**
+- Hourly KXBTCD events
+
+**strike_markets table:**
+- Individual strikes within each event
+- Settlement outcomes
+
+**strike_snapshots table:**
+- Distance from strike over time
+- Implied probability at each strike
+
+---
+
+## Quotes to Remember
+
+> "The goal is to find things that are predictable, even if only slightly." - Jim Simons
+
+> "We're right 50.75% of the time... but we're 100% right 50.75% of the time." - Renaissance employee
+
+> "Past performance is not indicative of future results, but it's the best indicator we have if the sample size is large enough."
+
+---
+
+*Last updated: Feb 5, 2026 - Shifted to data-first quantitative approach*
