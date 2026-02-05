@@ -370,6 +370,112 @@ class BTC15MStrategy:
         else:
             return "high"
 
+    def calculate_choppiness(
+        self,
+        price_history: List[Dict],
+        reference_price: float,
+        lookback_count: int = 30
+    ) -> Dict[str, Any]:
+        """
+        Calculate choppiness metrics to detect ranging/oscillating markets.
+
+        Returns dict with:
+        - is_choppy: bool - True if market appears to be oscillating
+        - reference_crosses: int - How many times price crossed reference
+        - direction_changes: int - How many times direction changed
+        - range_vs_movement: float - Range / net movement (high = choppy)
+        - details: str - Human-readable explanation
+
+        Key insight: The 2100-00 nightmare market had price oscillating ±0.2%
+        around reference, causing stop losses on both YES and NO positions.
+        Detecting this pattern early prevents multiple losing trades.
+        """
+        result = {
+            "is_choppy": False,
+            "reference_crosses": 0,
+            "direction_changes": 0,
+            "range_vs_movement": 0.0,
+            "avg_distance_from_ref": 0.0,
+            "details": ""
+        }
+
+        if len(price_history) < 5 or reference_price <= 0:
+            result["details"] = "Insufficient data"
+            return result
+
+        # Get recent prices
+        prices = [p["price"] for p in price_history[-lookback_count:]]
+        if len(prices) < 5:
+            result["details"] = "Insufficient price points"
+            return result
+
+        # METRIC 1: Reference crossings
+        # Count how many times price crosses the reference price
+        crosses = 0
+        for i in range(1, len(prices)):
+            prev_above = prices[i-1] >= reference_price
+            curr_above = prices[i] >= reference_price
+            if prev_above != curr_above:
+                crosses += 1
+        result["reference_crosses"] = crosses
+
+        # METRIC 2: Direction changes
+        # Count how many times price direction changed
+        direction_changes = 0
+        for i in range(2, len(prices)):
+            prev_direction = prices[i-1] - prices[i-2]
+            curr_direction = prices[i] - prices[i-1]
+            if (prev_direction > 0 and curr_direction < 0) or \
+               (prev_direction < 0 and curr_direction > 0):
+                direction_changes += 1
+        result["direction_changes"] = direction_changes
+
+        # METRIC 3: Range vs net movement
+        # High range but low net movement = choppy
+        price_range = max(prices) - min(prices)
+        net_movement = abs(prices[-1] - prices[0])
+
+        if net_movement > 0:
+            result["range_vs_movement"] = price_range / net_movement
+        else:
+            result["range_vs_movement"] = 999.0  # Very choppy if no net movement
+
+        # METRIC 4: Average distance from reference
+        distances = [abs(p - reference_price) / reference_price for p in prices]
+        result["avg_distance_from_ref"] = sum(distances) / len(distances)
+
+        # DETERMINE IF CHOPPY
+        # Thresholds based on the 2100-00 nightmare market analysis:
+        # - 3+ reference crosses in 30 samples = oscillating
+        # - 10+ direction changes = whipsawing
+        # - Range/movement ratio > 3 = lots of movement, little progress
+        # - Avg distance < 0.2% = hovering around reference
+
+        choppy_reasons = []
+
+        if crosses >= 3:
+            choppy_reasons.append(f"{crosses} ref crosses")
+
+        if direction_changes >= 10:
+            choppy_reasons.append(f"{direction_changes} dir changes")
+
+        if result["range_vs_movement"] > 3.0:
+            choppy_reasons.append(f"range/move={result['range_vs_movement']:.1f}")
+
+        if result["avg_distance_from_ref"] < 0.002:  # < 0.2% from reference
+            choppy_reasons.append(f"near ref ({result['avg_distance_from_ref']*100:.2f}%)")
+
+        # Market is choppy if multiple indicators agree
+        if len(choppy_reasons) >= 2:
+            result["is_choppy"] = True
+            result["details"] = f"CHOPPY: {', '.join(choppy_reasons)}"
+        elif len(choppy_reasons) == 1:
+            result["details"] = f"Warning: {choppy_reasons[0]}"
+        else:
+            result["details"] = "Market trending"
+
+        return result
+
     def _estimate_probability(
         self,
         momentum: float,

@@ -29,13 +29,22 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 - **Problem**: Stop losses too wide (12%) causing larger losses than gains
 - **Result**: Wins averaged +$4.82, losses averaged -$8.69 (unfavorable ratio)
 
-### V7: Balanced Scalping (Current)
+### V7: Balanced Scalping
 - **Key Insight**: Winning trades need to be larger, losing trades need to be smaller
 - **Changes**:
   1. **Tighter stop loss**: 8% (was 12%) - cut losses faster
   2. **Fixed take profit**: 10% - lock in gains instead of waiting
   3. **Position sizing by time**: 50% size when >5 min left, 100% when ≤5 min
 - **Result**: Much better win/loss ratio, reduced risk on early trades
+
+### V8: Filtered Strategy (Current)
+- **Key Insight**: Avoid bad markets entirely, not just bad entries. The 2100-00 "nightmare market" caused 5 consecutive stop losses due to price oscillating around reference.
+- **New Filters Added**:
+  1. **Choppiness Filter**: Detect oscillating markets using reference crosses, direction changes, and range/movement ratio. Skip when 2+ indicators agree.
+  2. **Volume Surge Detection**: Fetch 1-min candles from Coinbase, compare current volume to 30-min average. Adjust position size: +25% on surge (≥2x), -50% on low volume (<0.5x).
+  3. **Probability Stability Filter**: Track Kalshi probability history. Skip if swing >15% or 4+ direction reversals. Prevents trading flip-flopping markets.
+  4. **Prior Market Momentum**: Track how previous market settled. Boost +25% for momentum continuation (aligned with strong prior), reduce -25% for counter-trend trades.
+- **Result**: Successfully avoided chaotic markets (e.g., 2230-30 with 51% prob swing). Counter-trend sizing limited losses on adverse trades.
 
 ## Key Learnings from Paper Trading
 
@@ -86,7 +95,27 @@ Starting capital: $1,000 → $1,015.36 (+1.54%)
 
 **Result**: 5+ consecutive wins, 0 stop losses triggered
 
-### Key Learnings from V5-V7 Evolution
+### V8 Session (Evening, Feb 4, 2026)
+Starting capital: $1,000 → $992.44 (-0.76%)
+
+| # | Position | Exit | P&L |
+|---|----------|------|-----|
+| 1 | 27 NO @ $0.99 | Settlement WIN | +$0.08 |
+| 2 | 19 YES @ $0.75 | Stop Loss | -$1.33 |
+| 3 | 15 YES @ $0.71 | Trailing Stop | +$0.15 |
+| 4 | 19 YES @ $0.75 | Stop Loss | -$1.14 |
+| 5 | 20 YES @ $0.73 | Stop Loss | -$5.20 |
+| 6 | 48 YES @ $0.92 | Settlement WIN | +$3.50 |
+| 7 | 30 NO @ $0.65 | Take Profit | +$2.38 |
+| 8 | 26 NO @ $0.76 | Stop Loss | -$2.60 |
+| 9 | 31 NO @ $0.63 | Stop Loss | -$3.41 |
+
+**V8 Filters in Action:**
+- **Prob Stability Filter**: Blocked 2230-30 market (51% prob swing) - avoided likely losses
+- **Counter-trend sizing**: Reduced position sizes on trades 2-5, limiting losses
+- **Choppiness filter**: Blocked multiple entries in oscillating markets
+
+### Key Learnings from V5-V8 Evolution
 
 **The Win/Loss Ratio Problem:**
 - V6 had larger losses than wins (avg loss -$8.69 vs avg win +$4.82)
@@ -98,29 +127,55 @@ Starting capital: $1,000 → $1,015.36 (+1.54%)
 2. **Fixed take profit (10%)**: Lock in gains instead of waiting for trailing stop
 3. **Position sizing by time**: 50% size on early trades reduces risk when volatility is higher
 
+**V8 Fixes That Worked:**
+1. **Choppiness filter**: Avoid markets where price oscillates around reference
+2. **Probability stability**: Skip flip-flopping markets (>15% swing or 4+ reversals)
+3. **Volume-based sizing**: Reduce size in low-volume (less conviction) periods
+4. **Prior momentum**: Reduce size on counter-trend trades, boost on continuation
+
 **Market Characteristics:**
 - Price within 0.15% of reference = choppy, directionless market (avoid)
 - Price 0.15%+ from reference = clearer direction signal
 - High-probability trades (>85%) should wait for final 5 minutes
 - Binary prices swing wildly near settlement - expect volatility
+- **Probability swings >15%** = uncertain market, skip entirely
+- **Low volume (<0.5x avg)** = reduced conviction, smaller positions
 
-## V7 Strategy Parameters (Current)
+## V8 Strategy Parameters (Current)
+
+### Entry Filters (must pass all)
+1. **Time window**: 1-13 minutes before settlement
+2. **Min price distance**: Price must be 0.15%+ from reference
+3. **Probability stability**: Market prob swing <15% and <4 reversals
+4. **Choppiness filter**: Not oscillating (based on ref crosses, direction changes, range/movement)
+5. **Cool-down**: 30s must pass after any stop loss
 
 ### Entry Logic
-1. **Late-market momentum** (5 min window): Market 85%+ skewed AND price confirms direction
-2. **High-probability**: Price 0.15%+ from reference AND market leans same direction
-3. **Min price distance**: Don't trade if price within 0.15% of reference (choppy market filter)
+1. **Late-market momentum** (5 min window): Market 65%+ skewed AND price confirms direction
+2. **High-probability** (last 5 min only): Market 85%+ AND price confirms
+3. **Standard edge trades**: Price 0.15%+ from reference AND market leans same direction
 
 ### Position Management
-- **Stop Loss**: 8% below entry (tighter to cut losses faster)
-- **Take Profit**: 10% above entry (fixed target to lock in gains)
-- **Trailing Stop**: Activates at 5% profit, trails 3% behind peak (backup if TP not hit)
+- **Stop Loss**: 8% below entry
+- **Take Profit**: 10% above entry (fixed target)
+- **Trailing Stop**: Activates at 5% profit, trails 3% behind peak
 - **Near settlement**: Lock in any profit with <1 minute left
-- **Cool-down**: 30s after stop loss before re-entry
 
-### Position Sizing (Time-Based)
-- **Early trades (>5 min left)**: 50% of normal size (higher risk)
-- **Late trades (≤5 min left)**: 100% of normal size (lower risk)
+### Position Sizing (Multiplicative)
+```
+final_size = base_size × time_mult × volume_mult × momentum_mult
+```
+
+| Factor | Condition | Multiplier |
+|--------|-----------|------------|
+| **Time** | >5 min left | 50% |
+| **Time** | ≤5 min left | 100% |
+| **Volume** | Surge (≥2x avg) | +25% |
+| **Volume** | Low (<0.5x avg) | -50% |
+| **Momentum** | Aligned + strong (≥0.5%) | +25% |
+| **Momentum** | Aligned + moderate | +10% |
+| **Momentum** | Counter-trend + strong | -25% |
+| **Momentum** | Counter-trend + moderate | -10% |
 
 ### Risk Parameters
 - Max position per strike: $75
