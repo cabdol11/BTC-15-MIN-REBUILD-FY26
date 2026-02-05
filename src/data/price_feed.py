@@ -324,6 +324,108 @@ class PriceFeed:
 
         return result
 
+    def calculate_htf_momentum(self) -> Dict:
+        """
+        Calculate Higher Timeframe (HTF) momentum to understand broader BTC trend.
+
+        Uses 1-minute candles to calculate:
+        - 1-hour momentum (price change over last 60 min)
+        - 4-hour momentum (price change over last 240 min, or available data)
+        - Trend bias (UP, DOWN, NEUTRAL)
+        - Strength (STRONG, MODERATE, WEAK)
+
+        This helps the trader lean toward trades that align with the broader trend.
+
+        Returns:
+            Dict with:
+            - bias: str - "UP", "DOWN", or "NEUTRAL"
+            - strength: str - "STRONG", "MODERATE", or "WEAK"
+            - h1_change: float - 1-hour price change %
+            - h4_change: float - 4-hour price change % (or available)
+            - current_price: float - Current BTC price
+            - h1_price: float - Price 1 hour ago
+            - multiplier: float - Position size multiplier for aligned/opposed trades
+            - details: str - Human-readable explanation
+        """
+        result = {
+            "bias": "NEUTRAL",
+            "strength": "WEAK",
+            "h1_change": 0.0,
+            "h4_change": 0.0,
+            "current_price": 0.0,
+            "h1_price": 0.0,
+            "multiplier": 1.0,
+            "details": ""
+        }
+
+        # Fetch up to 300 minutes of candles (5 hours - Coinbase limit)
+        candles = self.get_recent_candles(minutes=300)
+
+        if len(candles) < 60:
+            result["details"] = "Insufficient data for HTF momentum"
+            return result
+
+        # Current price (most recent complete candle)
+        result["current_price"] = candles[-2].close
+
+        # 1-hour momentum (60 candles ago)
+        if len(candles) >= 62:
+            result["h1_price"] = candles[-62].close
+            result["h1_change"] = (result["current_price"] - result["h1_price"]) / result["h1_price"]
+
+        # 4-hour momentum (240 candles ago, or as far back as we have)
+        lookback_4h = min(len(candles) - 2, 242)
+        if lookback_4h >= 60:
+            h4_price = candles[-lookback_4h].close
+            result["h4_change"] = (result["current_price"] - h4_price) / h4_price
+
+        # Determine bias based on both timeframes
+        h1_up = result["h1_change"] > 0.001  # > 0.1%
+        h1_down = result["h1_change"] < -0.001
+        h4_up = result["h4_change"] > 0.002  # > 0.2%
+        h4_down = result["h4_change"] < -0.002
+
+        # Strong trend: both timeframes agree
+        if h1_up and h4_up:
+            result["bias"] = "UP"
+            if result["h1_change"] >= 0.005 or result["h4_change"] >= 0.01:
+                result["strength"] = "STRONG"
+                result["multiplier"] = 1.20  # +20% for aligned trades
+            else:
+                result["strength"] = "MODERATE"
+                result["multiplier"] = 1.10
+        elif h1_down and h4_down:
+            result["bias"] = "DOWN"
+            if result["h1_change"] <= -0.005 or result["h4_change"] <= -0.01:
+                result["strength"] = "STRONG"
+                result["multiplier"] = 1.20
+            else:
+                result["strength"] = "MODERATE"
+                result["multiplier"] = 1.10
+        elif h1_up and not h4_down:
+            result["bias"] = "UP"
+            result["strength"] = "WEAK"
+            result["multiplier"] = 1.05
+        elif h1_down and not h4_up:
+            result["bias"] = "DOWN"
+            result["strength"] = "WEAK"
+            result["multiplier"] = 1.05
+        else:
+            result["bias"] = "NEUTRAL"
+            result["strength"] = "WEAK"
+            result["multiplier"] = 1.0
+
+        # Format details
+        h1_dir = "+" if result["h1_change"] >= 0 else ""
+        h4_dir = "+" if result["h4_change"] >= 0 else ""
+        result["details"] = (
+            f"HTF {result['bias']} ({result['strength']}): "
+            f"1h {h1_dir}{result['h1_change']*100:.2f}%, "
+            f"4h {h4_dir}{result['h4_change']*100:.2f}%"
+        )
+
+        return result
+
 
 def main():
     """Test price feeds"""

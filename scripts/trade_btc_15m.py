@@ -94,6 +94,11 @@ class BTC15MTrader:
         # Minimum profit potential (V8.1)
         self.min_profit_ratio = 1.0  # Max profit must be >= stop loss risk
 
+        # Higher timeframe momentum (V8.1)
+        self.htf_momentum: Optional[Dict] = None
+        self.htf_last_update: Optional[datetime] = None
+        self.htf_update_interval = 120  # Update every 2 minutes
+
     def run(self, check_interval: int = 10):
         """Main trading loop"""
         self._print_header()
@@ -127,6 +132,7 @@ class BTC15MTrader:
         print(f"\nV8.1 PROTECTIONS:")
         print(f"  Per-Market Loss Limit: Max {self.max_stops_per_market} stop losses per market")
         print(f"  Min Profit Potential: Max profit must be >= stop loss ({self.stop_loss_pct:.0%})")
+        print(f"  HTF Momentum: Boost aligned trades, reduce opposed trades")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
 
@@ -199,6 +205,11 @@ class BTC15MTrader:
         else:
             print("  Current BTC: N/A (using market data)")
             price_vs_ref = 0
+
+        # V8.1: Update higher timeframe momentum periodically
+        self._update_htf_momentum()
+        if self.htf_momentum and self.htf_momentum["bias"] != "NEUTRAL":
+            print(f"  {self.htf_momentum['details']}")
 
         # V6: Time restrictions
         if minutes_left < 1:
@@ -301,6 +312,29 @@ class BTC15MTrader:
             if self.price_history:
                 return self.price_history[-1]["price"]
             return None
+
+    def _update_htf_momentum(self):
+        """
+        Update higher timeframe momentum periodically.
+
+        Only fetches new data every htf_update_interval seconds to avoid
+        excessive API calls.
+        """
+        now = datetime.now()
+
+        # Check if we need to update
+        if self.htf_last_update:
+            elapsed = (now - self.htf_last_update).total_seconds()
+            if elapsed < self.htf_update_interval:
+                return  # Too soon, use cached value
+
+        # Update HTF momentum
+        try:
+            self.htf_momentum = self.price_feed.calculate_htf_momentum()
+            self.htf_last_update = now
+        except Exception as e:
+            # Silent fail - keep using previous value
+            pass
 
     def _update_prob_history(self, market: BTC15MMarket):
         """Track market probability history for stability analysis"""
@@ -536,7 +570,22 @@ class BTC15MTrader:
             if momentum_multiplier != 1.0:
                 print(f"  {momentum['details']}")
 
-        position_size = int(base_position_size * size_multiplier * volume_multiplier * momentum_multiplier)
+        # V8.1: Adjust for higher timeframe momentum
+        htf_multiplier = 1.0
+        if self.htf_momentum and self.htf_momentum["bias"] != "NEUTRAL":
+            signal_is_up = (signal.side == "yes")
+            htf_is_up = (self.htf_momentum["bias"] == "UP")
+
+            if signal_is_up == htf_is_up:
+                # Trade aligns with HTF trend - boost
+                htf_multiplier = self.htf_momentum["multiplier"]
+                print(f"  HTF ALIGNED ({self.htf_momentum['bias']}): +{(htf_multiplier-1)*100:.0f}% size")
+            else:
+                # Trade opposes HTF trend - reduce
+                htf_multiplier = 2.0 - self.htf_momentum["multiplier"]  # Inverse: 1.20 -> 0.80
+                print(f"  HTF OPPOSED ({self.htf_momentum['bias']}): -{(1-htf_multiplier)*100:.0f}% size")
+
+        position_size = int(base_position_size * size_multiplier * volume_multiplier * momentum_multiplier * htf_multiplier)
         if position_size != base_position_size:
             print(f"  Position scaled: {base_position_size} -> {position_size}")
 
