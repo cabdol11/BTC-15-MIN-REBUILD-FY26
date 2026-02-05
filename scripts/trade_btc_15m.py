@@ -87,6 +87,13 @@ class BTC15MTrader:
         self.last_observed_reference: Optional[float] = None
         self.last_observed_price: Optional[float] = None
 
+        # Per-market loss limit (V8.1)
+        self.market_stop_losses: Dict[str, int] = {}  # {ticker: count}
+        self.max_stops_per_market = 2  # Skip market after this many stop losses
+
+        # Minimum profit potential (V8.1)
+        self.min_profit_ratio = 1.0  # Max profit must be >= stop loss risk
+
     def run(self, check_interval: int = 10):
         """Main trading loop"""
         self._print_header()
@@ -103,7 +110,7 @@ class BTC15MTrader:
     def _print_header(self):
         """Print startup header"""
         print("\n" + "=" * 60)
-        print("BTC 15-MINUTE TRADER - V8 FILTERED")
+        print("BTC 15-MINUTE TRADER - V8.1 OVERNIGHT")
         print("=" * 60)
         print(f"Mode: {'PAPER TRADING' if self.paper_trading else '*** LIVE ***'}")
         print(f"Capital: ${self.capital:,.2f}")
@@ -112,12 +119,14 @@ class BTC15MTrader:
         print(f"  Stop Loss: {self.stop_loss_pct:.0%} | Take Profit: {self.take_profit_pct:.0%}")
         print(f"  Trailing Stop: {self.trailing_stop_activation:.0%} activate, {self.trailing_stop_distance:.0%} trail")
         print(f"  Position Sizing: {self.early_size_multiplier:.0%} early / {self.late_size_multiplier:.0%} late")
-        print(f"\nV8 FILTERS & ENHANCEMENTS:")
+        print(f"\nV8 FILTERS:")
         print(f"  Choppiness Filter: Skip oscillating markets")
         print(f"  Volume Surge: +25% size on surge, -50% on low")
         print(f"  Prob Stability: Skip if swing >{self.prob_stability_threshold:.0%} or 4+ reversals")
-        print(f"  Prior Momentum: +25% aligned w/ strong, -25% counter-trend")
-        print(f"  Min Price Distance: {self.min_price_distance:.2%} from reference")
+        print(f"  Prior Momentum: +25% aligned, -25% counter-trend")
+        print(f"\nV8.1 PROTECTIONS:")
+        print(f"  Per-Market Loss Limit: Max {self.max_stops_per_market} stop losses per market")
+        print(f"  Min Profit Potential: Max profit must be >= stop loss ({self.stop_loss_pct:.0%})")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
 
@@ -208,6 +217,12 @@ class BTC15MTrader:
                 print(f"  Cool-down: {remaining}s remaining after stop loss")
                 return
 
+        # V8.1: Per-market loss limit - skip market after too many stop losses
+        market_stops = self.market_stop_losses.get(market.ticker, 0)
+        if market_stops >= self.max_stops_per_market:
+            print(f"  Market blocked: {market_stops} stop losses already - skipping rest of market")
+            return
+
         # V8 PROBABILITY STABILITY FILTER: Detect uncertain/flip-flopping markets
         prob_stability = self._calculate_prob_stability()
         if prob_stability["is_unstable"]:
@@ -254,6 +269,12 @@ class BTC15MTrader:
         if signal.entry_price > 0.85 and minutes_left > self.late_entry_minutes:
             max_gain_pct = (1.0 - signal.entry_price) / signal.entry_price
             print(f"  High-prob trade (max {max_gain_pct:.0%} gain) - waiting for final {self.late_entry_minutes} min")
+            return
+
+        # V8.1: Check minimum profit potential vs stop loss risk
+        max_profit_pct = (1.0 - signal.entry_price) / signal.entry_price
+        if max_profit_pct < self.stop_loss_pct * self.min_profit_ratio:
+            print(f"  Bad risk/reward: max profit {max_profit_pct:.0%} < stop loss {self.stop_loss_pct:.0%} - skipping")
             return
 
         self._execute_signal(signal, market, minutes_left)
@@ -631,9 +652,13 @@ class BTC15MTrader:
             print(f"\n  *** EXIT: {exit_reason} ***")
             self._close_position_early(market, current_sell_price, exit_reason)
 
-            # Track stop loss time for cool-down
+            # Track stop loss time for cool-down and per-market limit
             if is_stop_loss:
                 self.last_stop_loss_time = datetime.now()
+                # V8.1: Track stop losses per market
+                ticker = market.ticker
+                self.market_stop_losses[ticker] = self.market_stop_losses.get(ticker, 0) + 1
+                print(f"  [Market stop loss count: {self.market_stop_losses[ticker]}/{self.max_stops_per_market}]")
 
             return True
 
