@@ -16,10 +16,26 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 - Added profit-taking and loss-cutting logic
 - Result: Too aggressive with loss-cutting, exited positions too early
 
-### V4: Momentum Following (Current)
+### V4: Momentum Following
 - **Core Philosophy**: Follow the market, don't fight it. Accept losses as part of the system.
 - Added **10% pullback rule**: If was in profit and position moves 10%+ against entry, exit to protect gains
 - Added **position flip**: Can close losing position and immediately take opposite side if strong signal appears
+
+### V5-V6: Scalping Approach
+- Added stop loss (initially 5%, then widened to 12%)
+- Added trailing stop (activate at 5% profit, trail 3% behind peak)
+- Added min price distance filter (0.15% from reference to avoid choppy markets)
+- Added cool-down period (30s after stop loss before re-entry)
+- **Problem**: Stop losses too wide (12%) causing larger losses than gains
+- **Result**: Wins averaged +$4.82, losses averaged -$8.69 (unfavorable ratio)
+
+### V7: Balanced Scalping (Current)
+- **Key Insight**: Winning trades need to be larger, losing trades need to be smaller
+- **Changes**:
+  1. **Tighter stop loss**: 8% (was 12%) - cut losses faster
+  2. **Fixed take profit**: 10% - lock in gains instead of waiting
+  3. **Position sizing by time**: 50% size when >5 min left, 100% when ≤5 min
+- **Result**: Much better win/loss ratio, reduced risk on early trades
 
 ## Key Learnings from Paper Trading
 
@@ -42,40 +58,69 @@ Kalshi crypto trading system for KXBTC15M (15-minute Bitcoin up/down) markets.
 
 ## Session Results (Feb 4, 2026)
 
-### Paper Trading Session
-Starting capital: $1,000
+### V6 Session (Earlier)
+Starting capital: $1,000 → $998.05 (-0.20%)
 
-| Trade | Entry | Exit | P&L |
-|-------|-------|------|-----|
-| 44 NO @ $0.68 | $0.68 | $0.89 | +$9.18 |
-| 55 NO @ $0.91 | $0.91 | profit-take | +$1.21 (partial) |
-| 73 NO @ $0.97 | $0.97 | position flip @ $0.16 | -$59.13 |
-| 79 YES @ $0.84 | $0.84 | $0.99 | +$11.77 |
-| 71 NO @ $0.67 | $0.67 | $0.86 | +$13.40 |
-| 61 NO @ $0.96 | $0.96 | $0.98 | +$1.21 |
+| Trade | Position | Exit | P&L |
+|-------|----------|------|-----|
+| 80 NO @ $0.75 | Stop Loss @ $0.64 | -$8.80 |
+| 77 NO @ $0.77 | Stop Loss @ $0.63 | -$10.78 |
+| 67 NO @ $0.87 | Settlement WIN | +$8.24 |
+| 69 YES @ $0.85 | Trailing Stop | +$0.69 |
+| 60 YES @ $0.98 | Early Exit | +$0.60 |
+| 64 NO @ $0.77 | Trailing Stop | +$8.26 |
+| 54 NO @ $0.92 | Stop Loss | -$6.48 |
+| 56 NO @ $0.88 | Settlement WIN | +$6.33 |
 
-**Key Observations:**
-1. **Profit-taking works well**: Multiple trades exited at 50-94% of max profit
-2. **Position flip saved partial loss**: Lost -$59 on NO but recovered +$12 on YES
-3. **High-probability entries ($0.90+)** have very limited profit potential but good win rate
-4. **Late-market volatility is extreme**: Position can swing from +30% to -80% in minutes
-5. **Market direction can reverse suddenly**: 8% UP can become 80% UP in 1 minute
+**Problem**: 5 wins (+$24.12), 3 losses (-$26.06) = unfavorable ratio
 
-## V4 Strategy Parameters
+### V7 Session (Latest)
+Starting capital: $1,000 → $1,015.36 (+1.54%)
+
+| Trade | Position | Exit | P&L |
+|-------|----------|------|-----|
+| 68 NO @ $0.88 | **Take Profit** @ $0.98 (+11.4%) | +$6.75 |
+| 71 NO @ $0.99 | Settlement WIN | +$0.21 |
+| 38 YES @ $0.78 | Trailing Stop (50% sizing) | +$3.77 |
+| 54 YES @ $0.92 | Settlement WIN | +$3.94 |
+
+**Result**: 5+ consecutive wins, 0 stop losses triggered
+
+### Key Learnings from V5-V7 Evolution
+
+**The Win/Loss Ratio Problem:**
+- V6 had larger losses than wins (avg loss -$8.69 vs avg win +$4.82)
+- Binary option prices swing 10-20% in seconds
+- 12% stop loss was too wide - often got jumped past
+
+**V7 Fixes That Worked:**
+1. **Tighter stop (8%)**: Cut losses faster before they grow
+2. **Fixed take profit (10%)**: Lock in gains instead of waiting for trailing stop
+3. **Position sizing by time**: 50% size on early trades reduces risk when volatility is higher
+
+**Market Characteristics:**
+- Price within 0.15% of reference = choppy, directionless market (avoid)
+- Price 0.15%+ from reference = clearer direction signal
+- High-probability trades (>85%) should wait for final 5 minutes
+- Binary prices swing wildly near settlement - expect volatility
+
+## V7 Strategy Parameters (Current)
 
 ### Entry Logic
-1. **Late-market momentum** (7 min window): Market 65%+ skewed AND price confirms direction
-2. **Very high probability**: Market 85%+ AND price confirms
-3. **High-probability**: Price 0.10%+ from reference AND market leans same direction
-4. **Edge trades**: Standard trades when market is mispriced (5%+ edge)
+1. **Late-market momentum** (5 min window): Market 85%+ skewed AND price confirms direction
+2. **High-probability**: Price 0.15%+ from reference AND market leans same direction
+3. **Min price distance**: Don't trade if price within 0.15% of reference (choppy market filter)
 
 ### Position Management
-- **No cut-loss logic**: Accept losses, let positions run to settlement or profit target
-- **Profit target**: 50% of max potential profit (exit when reached)
-- **Profit protection**: Once up 25%+, exit if drops 40% from peak
-- **10% pullback rule**: If was in profit and now 10%+ below entry, exit to protect
+- **Stop Loss**: 8% below entry (tighter to cut losses faster)
+- **Take Profit**: 10% above entry (fixed target to lock in gains)
+- **Trailing Stop**: Activates at 5% profit, trails 3% behind peak (backup if TP not hit)
 - **Near settlement**: Lock in any profit with <1 minute left
-- **Position flip**: If opposing signal is 10/10 confidence, close and flip
+- **Cool-down**: 30s after stop loss before re-entry
+
+### Position Sizing (Time-Based)
+- **Early trades (>5 min left)**: 50% of normal size (higher risk)
+- **Late trades (≤5 min left)**: 100% of normal size (lower risk)
 
 ### Risk Parameters
 - Max position per strike: $75

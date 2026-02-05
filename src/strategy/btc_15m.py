@@ -131,9 +131,9 @@ class BTC15MStrategy:
         self.strong_above_ref = 0.0010  # 0.10% above = YES signal (lowered)
         self.strong_below_ref = -0.0010  # 0.10% below = NO signal (lowered)
 
-        # Late-market momentum thresholds - MORE AGGRESSIVE
-        self.late_market_minutes = 7  # Extended: Within 7 minutes of close
-        self.late_market_skew = 0.65  # Lowered: Market 65%+ = join it
+        # V5 SCALPING: Late-market trades only in final 5 minutes
+        self.late_market_minutes = 5  # Only last 5 minutes for high prob
+        self.late_market_skew = 0.65  # Market 65%+ = join it
 
     def analyze(
         self,
@@ -231,21 +231,23 @@ class BTC15MStrategy:
                 reasoning = f"LATE MOMENTUM: Market {1-market_prob:.0%} DOWN, price confirms ({price_vs_ref*100:.2f}%)"
 
         # =================================================================
-        # TYPE 2: VERY HIGH PROBABILITY TRADES (85%+)
+        # TYPE 2: VERY HIGH PROBABILITY TRADES (85%+) - LATE ONLY
         # =================================================================
-        # V4: If market is 85%+ confident AND price confirms, TRUST IT
-        # Even paying $0.90 for 10% gain is worth it at this probability
-        if direction == SignalDirection.NEUTRAL:
+        # V5: High probability trades ONLY in last 5 minutes
+        # Too risky to enter early - market can reverse
+        if direction == SignalDirection.NEUTRAL and minutes_until_close <= 5:
             if market_prob >= 0.85 and price_vs_ref > 0:
                 direction = SignalDirection.UP
                 edge = max(edge_for_up, 0.01)
                 entry_price = market.yes_ask
-                reasoning = f"HIGH PROB: Market {market_prob:.0%} UP, price +{price_vs_ref*100:.2f}%"
+                is_late_market_trade = True
+                reasoning = f"LATE HIGH PROB: Market {market_prob:.0%} UP, price +{price_vs_ref*100:.2f}%"
             elif market_prob <= 0.15 and price_vs_ref < 0:
                 direction = SignalDirection.DOWN
                 edge = max(edge_for_down, 0.01)
                 entry_price = market.no_ask
-                reasoning = f"HIGH PROB: Market {1-market_prob:.0%} DOWN, price {price_vs_ref*100:.2f}%"
+                is_late_market_trade = True
+                reasoning = f"LATE HIGH PROB: Market {1-market_prob:.0%} DOWN, price {price_vs_ref*100:.2f}%"
 
         # =================================================================
         # TYPE 3: HIGH-PROBABILITY TRADES

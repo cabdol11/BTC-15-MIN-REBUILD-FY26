@@ -51,11 +51,24 @@ class BTC15MTrader:
         self.trades: List[Dict] = []
         self.price_history: List[Dict] = []
 
-        # Profit-taking parameters - V4: More patient, let winners run
-        self.profit_target_pct = 0.50      # Take profit at 50% of max potential
-        self.profit_protect_threshold = 0.25  # Protect profits once up 25%+
-        self.profit_drawdown_exit = 0.40   # Exit if lose 40% of peak profit
-        self.peak_unrealized_pnl = 0.0     # Track highest profit reached
+        # V7 BALANCED SCALPING PARAMETERS
+        self.stop_loss_pct = 0.08         # Tighter stop: 8% below entry (was 12%)
+        self.take_profit_pct = 0.10       # Fixed take profit: 10% above entry
+        self.late_entry_minutes = 5       # High prob trades only in last 5 min
+        self.min_price_distance = 0.0015  # Don't trade if price within 0.15% of reference
+
+        # Trailing stop parameters (backup if take profit not hit)
+        self.trailing_stop_activation = 0.05  # Activate trailing stop at 5% profit
+        self.trailing_stop_distance = 0.03    # Trail 3% behind peak
+        self.peak_price_pct = 0.0             # Track peak profit % from entry
+
+        # Position sizing by time remaining
+        self.early_size_multiplier = 0.50     # 50% size when >5 min left (higher risk)
+        self.late_size_multiplier = 1.00      # 100% size when <=5 min left (lower risk)
+
+        # Cool-down after stop loss
+        self.cooldown_seconds = 30            # Wait 30s after stop loss before re-entry
+        self.last_stop_loss_time = None       # Track when last stop loss occurred
 
         # Session stats
         self.session_start = datetime.now()
@@ -76,11 +89,18 @@ class BTC15MTrader:
     def _print_header(self):
         """Print startup header"""
         print("\n" + "=" * 60)
-        print("BTC 15-MINUTE TRADER")
+        print("BTC 15-MINUTE TRADER - V7 BALANCED")
         print("=" * 60)
         print(f"Mode: {'PAPER TRADING' if self.paper_trading else '*** LIVE ***'}")
         print(f"Capital: ${self.capital:,.2f}")
         print(f"Started: {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
+        print(f"\nV7 RULES:")
+        print(f"  Stop Loss: {self.stop_loss_pct:.0%} (tighter to cut losses)")
+        print(f"  Take Profit: {self.take_profit_pct:.0%} (fixed target)")
+        print(f"  Position Sizing: {self.early_size_multiplier:.0%} early / {self.late_size_multiplier:.0%} late")
+        print(f"  Trailing Stop: Activates at {self.trailing_stop_activation:.0%}, trails {self.trailing_stop_distance:.0%}")
+        print(f"  Min Price Distance: {self.min_price_distance:.2%} from reference")
+        print(f"  Cool-down: {self.cooldown_seconds}s after stop loss")
         print("=" * 60)
         print("\nPress Ctrl+C to stop\n")
 
@@ -123,23 +143,18 @@ class BTC15MTrader:
         minutes_left = int((market.close_time - now_utc).total_seconds() / 60)
         print(f"  Time left: {minutes_left} minutes")
 
-        # Check for settlement or profit-taking on current position
+        # V5 SCALPING: Check stop loss / take profit on current position
         if self.current_position:
-            # First check if we should take profit early
+            # Check if we should exit (stop loss or take profit)
             closed = self._check_profit_taking(market, minutes_left)
             if closed:
                 # Position closed - allow re-entry this cycle if conditions met
                 pass
             else:
-                # Still holding - check for position flip opportunity
-                # If market gives opposite signal, close current and flip
+                # Check for settlement
                 self._check_settlement(market, now_utc)
-                if self.current_position:  # Still open after settlement check
-                    # Check if we should flip the position
-                    self._update_price_history()
-                    flip_closed = self._check_position_flip(market, minutes_left)
-                    if not flip_closed:
-                        return  # Don't open new position while one is open
+                if self.current_position:
+                    return  # Still holding - wait for next cycle
 
         # Update price history
         self._update_price_history()
@@ -151,28 +166,48 @@ class BTC15MTrader:
             print(f"  Current BTC: ${current_price:,.2f} ({price_vs_ref:+.2%} vs ref)")
         else:
             print("  Current BTC: N/A (using market data)")
+            price_vs_ref = 0
 
-        # V4: Trade closer to settlement - only need 1 minute for execution
+        # V6: Time restrictions
         if minutes_left < 1:
             print("  Too close to settlement - waiting")
             return
 
-        # Start trading earlier in the window
         if minutes_left > 13:
-            print("  Too early in the window - waiting")
+            print("  Too early in window - waiting")
             return
 
-        # Run strategy
+        # V6: Check cool-down after stop loss
+        if self.last_stop_loss_time:
+            seconds_since_stop = (datetime.now() - self.last_stop_loss_time).total_seconds()
+            if seconds_since_stop < self.cooldown_seconds:
+                remaining = int(self.cooldown_seconds - seconds_since_stop)
+                print(f"  Cool-down: {remaining}s remaining after stop loss")
+                return
+
+        # V6: Don't trade if price is too close to reference (choppy market)
+        if abs(price_vs_ref) < self.min_price_distance:
+            print(f"  Price too close to reference ({price_vs_ref:+.2%}) - need {self.min_price_distance:.2%}+")
+            return
+
+        # Run strategy to get signal
         signal = self.strategy.analyze(
             market=market,
             price_history=self.price_history,
             minutes_until_close=minutes_left
         )
 
-        if signal:
-            self._execute_signal(signal, market)
-        else:
+        if not signal:
             print("  No signal")
+            return
+
+        # V6: High-prob trades (entry > $0.85) only in last 5 minutes
+        if signal.entry_price > 0.85 and minutes_left > self.late_entry_minutes:
+            max_gain_pct = (1.0 - signal.entry_price) / signal.entry_price
+            print(f"  High-prob trade (max {max_gain_pct:.0%} gain) - waiting for final {self.late_entry_minutes} min")
+            return
+
+        self._execute_signal(signal, market, minutes_left)
 
     def _update_price_history(self):
         """Update price history from real-time feed"""
@@ -197,16 +232,27 @@ class BTC15MTrader:
                 return self.price_history[-1]["price"]
             return None
 
-    def _execute_signal(self, signal: BTC15MSignal, market: BTC15MMarket):
-        """Execute a trading signal"""
+    def _execute_signal(self, signal: BTC15MSignal, market: BTC15MMarket, minutes_left: int):
+        """Execute a trading signal with position sizing based on time remaining"""
         print(f"\n  *** SIGNAL: {signal.direction.name} ***")
         print(f"  Edge: {signal.edge:.1%}")
         print(f"  Confidence: {signal.confidence}/10")
         print(f"  Entry: ${signal.entry_price:.2f}")
         print(f"  Reasoning: {signal.reasoning}")
 
-        # Calculate position size
-        position_size = self.strategy.calculate_position_size(signal, self.capital)
+        # Calculate base position size
+        base_position_size = self.strategy.calculate_position_size(signal, self.capital)
+
+        # V7: Scale position size based on time remaining
+        # More time = more risk = smaller position
+        if minutes_left > self.late_entry_minutes:
+            size_multiplier = self.early_size_multiplier
+        else:
+            size_multiplier = self.late_size_multiplier
+
+        position_size = int(base_position_size * size_multiplier)
+        if position_size != base_position_size:
+            print(f"  Position scaled: {base_position_size} -> {position_size} ({size_multiplier:.0%} sizing)")
 
         if position_size <= 0:
             print("  Position size is 0 - skipping")
@@ -233,7 +279,7 @@ class BTC15MTrader:
                 "close_time": market.close_time
             }
             self.capital -= cost
-            self.peak_unrealized_pnl = 0.0  # Reset peak tracking for new position
+            self.peak_price_pct = 0.0  # Reset trailing stop tracking for new position
 
             print(f"\n  [PAPER] FILLED: {position_size} {signal.side.upper()} @ ${signal.entry_price:.2f}")
             print(f"  Cost: ${cost:.2f}")
@@ -244,15 +290,12 @@ class BTC15MTrader:
 
     def _check_profit_taking(self, market: BTC15MMarket, minutes_left: int) -> bool:
         """
-        Check if we should take profit on current position early.
+        V7 BALANCED: Tighter stops, fixed take profit, trailing stop backup.
 
-        V3 Profit-Taking Logic:
-        1. Calculate unrealized P&L based on current market prices
-        2. Track peak profit reached
-        3. Take profit if:
-           - Hit profit target (40% of max potential)
-           - OR profit is declining from peak (down 50% from peak)
-        4. Also exit if position is turning into a loss
+        - Stop loss: 8% below entry (tighter to cut losses faster)
+        - Take profit: 10% above entry (fixed target)
+        - Trailing stop: Activates at 5% profit, trails 3% behind peak (if TP not hit)
+        - Near settlement: Lock in any profit
 
         Returns True if position was closed, False otherwise.
         """
@@ -262,76 +305,71 @@ class BTC15MTrader:
         pos = self.current_position
 
         # Calculate what we could sell for right now
-        # For YES position: sell at yes_bid
-        # For NO position: sell at no_bid (which is 1 - yes_ask)
         if pos["side"] == "yes":
             current_sell_price = market.yes_bid
         else:
             current_sell_price = market.no_bid
 
         if current_sell_price <= 0:
-            # Can't determine exit price
             return False
 
-        # Calculate unrealized P&L per contract
+        # Calculate P&L as percentage of entry
         entry_price = pos["entry_price"]
         pnl_per_contract = current_sell_price - entry_price
         total_unrealized_pnl = pnl_per_contract * pos["contracts"]
-
-        # Calculate max potential profit (if contract settles at $1)
-        max_profit_per_contract = 1.0 - entry_price
-        max_profit = max_profit_per_contract * pos["contracts"]
-
-        # Calculate profit as percentage of max
-        profit_pct_of_max = pnl_per_contract / max_profit_per_contract if max_profit_per_contract > 0 else 0
-
-        # Update peak profit tracking
-        if total_unrealized_pnl > self.peak_unrealized_pnl:
-            self.peak_unrealized_pnl = total_unrealized_pnl
-
-        # Calculate profit as percentage of entry (for display)
         profit_pct_of_entry = pnl_per_contract / entry_price if entry_price > 0 else 0
 
+        # For display
+        max_profit_per_contract = 1.0 - entry_price
+        profit_pct_of_max = pnl_per_contract / max_profit_per_contract if max_profit_per_contract > 0 else 0
+
+        # Update peak tracking for trailing stop
+        if profit_pct_of_entry > self.peak_price_pct:
+            self.peak_price_pct = profit_pct_of_entry
+
+        # Display with trailing stop info
         print(f"  Position: {pos['contracts']} {pos['side'].upper()} @ ${entry_price:.2f}")
         print(f"  Can sell at: ${current_sell_price:.2f} ({profit_pct_of_entry:+.1%})")
+        if self.peak_price_pct >= self.trailing_stop_activation:
+            trail_exit = self.peak_price_pct - self.trailing_stop_distance
+            print(f"  Trailing stop active: Peak {self.peak_price_pct:.1%}, exit if < {trail_exit:.1%}")
         print(f"  Unrealized P&L: ${total_unrealized_pnl:+.2f} ({profit_pct_of_max:.0%} of max)")
 
-        # Decision logic
         should_exit = False
         exit_reason = ""
+        is_stop_loss = False
 
-        # RULE 1: Take profit if we've captured enough of the max potential
-        if profit_pct_of_max >= self.profit_target_pct:
+        # RULE 1: STOP LOSS - Tighter 8% stop to cut losses faster
+        if profit_pct_of_entry <= -self.stop_loss_pct:
             should_exit = True
-            exit_reason = f"TARGET HIT: {profit_pct_of_max:.0%} of max profit"
+            is_stop_loss = True
+            exit_reason = f"STOP LOSS: Down {profit_pct_of_entry:.1%} from entry"
 
-        # RULE 2: Protect profits - if we were up 15%+ and now losing from peak
-        elif self.peak_unrealized_pnl > 0 and profit_pct_of_entry >= self.profit_protect_threshold:
-            # We're in profit protection mode
-            if total_unrealized_pnl < self.peak_unrealized_pnl * (1 - self.profit_drawdown_exit):
-                should_exit = True
-                exit_reason = f"PROTECT PROFIT: Down {(1 - total_unrealized_pnl/self.peak_unrealized_pnl)*100:.0f}% from peak"
-
-        # RULE 3: If we were in profit and position moved 10%+ against us, take profit
-        # This protects gains from evaporating during volatile swings
-        elif self.peak_unrealized_pnl > 0 and profit_pct_of_entry <= -0.10:
-            # We were in profit but now down 10%+ from entry - take whatever profit remains
-            if total_unrealized_pnl > 0:
-                should_exit = True
-                exit_reason = f"PULLBACK EXIT: Was in profit, now {profit_pct_of_entry:.1%} from entry - locking gain"
-            elif total_unrealized_pnl > -self.peak_unrealized_pnl:
-                # Even if small loss, better to exit than risk bigger loss
-                should_exit = True
-                exit_reason = f"PULLBACK EXIT: Was in profit, now {profit_pct_of_entry:.1%} from entry - cutting early"
-
-        # RULE 4: Take ANY profit if very close to settlement (2 min)
-        elif minutes_left <= 2 and total_unrealized_pnl > 0:
+        # RULE 2: TAKE PROFIT - Fixed 10% target
+        elif profit_pct_of_entry >= self.take_profit_pct:
             should_exit = True
-            exit_reason = f"TAKE PROFIT: {minutes_left}min left, locking in gain"
+            exit_reason = f"TAKE PROFIT: Up {profit_pct_of_entry:.1%} from entry"
+
+        # RULE 3: TRAILING STOP - If we hit 5%+ profit, trail 3% behind peak (backup if TP not hit)
+        elif self.peak_price_pct >= self.trailing_stop_activation:
+            trailing_exit_level = self.peak_price_pct - self.trailing_stop_distance
+            if profit_pct_of_entry <= trailing_exit_level:
+                should_exit = True
+                exit_reason = f"TRAILING STOP: Peak was {self.peak_price_pct:.1%}, now {profit_pct_of_entry:.1%}"
+
+        # RULE 4: Near settlement - take any profit
+        elif minutes_left <= 1 and total_unrealized_pnl > 0:
+            should_exit = True
+            exit_reason = f"SETTLEMENT NEAR: Locking in ${total_unrealized_pnl:.2f} profit"
 
         if should_exit:
-            print(f"\n  *** EARLY EXIT: {exit_reason} ***")
+            print(f"\n  *** EXIT: {exit_reason} ***")
             self._close_position_early(market, current_sell_price, exit_reason)
+
+            # Track stop loss time for cool-down
+            if is_stop_loss:
+                self.last_stop_loss_time = datetime.now()
+
             return True
 
         return False
@@ -452,7 +490,7 @@ class BTC15MTrader:
 
         # Clear position and reset peak tracking
         self.current_position = None
-        self.peak_unrealized_pnl = 0.0
+        self.peak_price_pct = 0.0
 
     def _check_settlement(self, market: BTC15MMarket, now_utc: datetime):
         """Check if current position should be settled"""
