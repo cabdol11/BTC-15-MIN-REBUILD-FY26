@@ -3,8 +3,12 @@
 Paper Trader for 15-Minute Momentum Strategies
 
 Implements the two statistically validated strategies from analysis:
-1. momentum_yes: Buy YES when price >0.15% above reference (82.8% win rate)
-2. momentum_no: Buy NO when price >0.15% below reference (86.3% win rate)
+1. momentum_yes: Buy YES when price >0.20% above reference
+2. momentum_no: Buy NO when price >0.20% below reference
+
+Threshold raised from 0.15% to 0.20% based on live paper trading:
+- Signals <0.18%: 33% win rate, -$12 loss
+- Signals >0.18%: 100% win rate, +$10 profit
 
 These strategies were validated on 236 settled markets with statistical significance.
 
@@ -41,7 +45,7 @@ class MomentumPaperTrader:
     - momentum_no: 86.3% win rate, +$0.011 avg P&L
     """
 
-    MOMENTUM_THRESHOLD = 0.0015  # 0.15% price distance required
+    MOMENTUM_THRESHOLD = 0.0020  # 0.20% price distance required (raised from 0.15% based on live testing)
 
     def __init__(
         self,
@@ -182,9 +186,10 @@ class MomentumPaperTrader:
         print(f"Position Size: ${self.position_size:.2f} per trade")
         print(f"Started: {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
         print()
-        print("VALIDATED STRATEGIES (from 236 settled markets):")
-        print(f"  momentum_yes: Buy YES when price >0.15% above ref (82.8% win rate)")
-        print(f"  momentum_no:  Buy NO when price >0.15% below ref (86.3% win rate)")
+        print("VALIDATED STRATEGIES (refined from live testing):")
+        print(f"  momentum_yes: Buy YES when price >0.20% above ref")
+        print(f"  momentum_no:  Buy NO when price >0.20% below ref")
+        print(f"  (Threshold raised from 0.15% - marginal signals were losing)")
         print()
         print("Trade database:", self.db_path)
         print("=" * 70)
