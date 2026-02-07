@@ -41,12 +41,24 @@ Kalshi cryptocurrency trading system targeting:
 - **KXBTC15M**: 15-minute Bitcoin up/down markets
 - **KXBTCD**: Hourly Bitcoin strike markets
 
-## Current Phase: Paper Trading (KXBTCD Hourly ATM YES)
+## Current Phase: Paper Trading (Two Strategies)
 
-**Status**: Paper trader running 7-day validation. Hourly data analysis showed 79.4% win rate, +17.1% edge on ATM YES strikes. Now validating out-of-sample with live paper trading.
+### 1. KXBTC15M 15-Minute Momentum (This Session)
+**Status**: Paper trading toward 50-trade validation threshold. Currently 10/50 trades, 100% win rate, +$18.26 P&L.
+
+**Strategy**: Buy YES when price >0.20% above reference, buy NO when price >0.20% below reference.
+
+**Check progress**:
+```bash
+python -c "import sqlite3; c=sqlite3.connect('data/paper_trades_15m.db').cursor(); c.execute('SELECT COUNT(*), SUM(CASE WHEN result=\"WIN\" THEN 1 ELSE 0 END), SUM(pnl) FROM trades WHERE settled=1 AND ABS(price_vs_ref)>=0.002'); r=c.fetchone(); print(f'{r[0]}/50 trades | {r[1]} wins ({r[1]/r[0]*100:.1f}%) | ${r[2]:.2f}')"
+```
+
+### 2. KXBTCD Hourly ATM YES (Separate Session)
+**Status**: Paper trader running 7-day validation. Hourly data analysis showed 79.4% win rate, +17.1% edge on ATM YES strikes.
 
 **Check progress**: `python scripts/check_paper_trader.py`
-**Kill/proceed checkpoints**: 20 trades (quick kill), 50 trades (first test), 75-100 trades (final verdict)
+
+**Kill/proceed checkpoints** (both strategies): 20 trades (quick kill), 50 trades (first test), 75-100 trades (final verdict)
 
 ---
 
@@ -56,9 +68,10 @@ Kalshi cryptocurrency trading system targeting:
 
 | Collector | Database | Interval | Purpose |
 |-----------|----------|----------|---------|
-| Enhanced 15-min | `data/enhanced_markets.db` | 10s | Primary strategy data |
-| Hourly Strikes | `data/hourly_markets.db` | 30s | Volatility/strike analysis |
+| Enhanced 15-min | `data/enhanced_markets.db` | 20s | Primary strategy data |
+| Hourly Strikes | `data/hourly_markets.db` | 60s | Volatility/strike analysis |
 | Hourly Paper Trader | `data/paper_trades_hourly.db` | 30s | ATM YES paper trading |
+| 15-min Paper Trader | `data/paper_trades_15m.db` | 15s | Momentum paper trading |
 
 ### Data Points Captured (Simons-Grade)
 
@@ -184,8 +197,9 @@ After evaluating our approach through Simons' lens, we identified fatal flaws:
 - `scripts/analyze_data.py` - Basic analysis
 
 ### Paper Trading
+- `scripts/paper_trade_15m.py` - KXBTC15M momentum paper trader (active)
 - `scripts/paper_trade_hourly.py` - KXBTCD hourly ATM YES paper trader (active)
-- `scripts/check_paper_trader.py` - Status checker for paper trading DB
+- `scripts/check_paper_trader.py` - Status checker for hourly paper trading DB
 
 ### Trading (On Hold)
 - `src/strategy/btc_15m.py` - Core strategy logic
@@ -262,6 +276,64 @@ python scripts/trade_btc_15m.py --capital 1000
 - [ ] Start with minimal capital ($100)
 - [ ] Scale only if results match expectations
 - [ ] Continuous monitoring and adjustment
+
+---
+
+## KXBTC15M 15-Minute Momentum Strategy
+
+### The Edge (From Analysis of 236 Settled Markets)
+
+- **Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference
+- **Win condition**: BTC ends above (YES) or below (NO) the reference price
+- **Backtest**: momentum_yes 82.8%, momentum_no 86.3% at 0.15% threshold
+- **Live refinement**: Threshold raised to 0.20% based on paper trading results
+
+### Critical Discovery: Threshold Matters
+
+Initial backtest used 0.15% threshold. Live paper trading revealed:
+
+| Signal Strength | Trades | Win Rate | P&L |
+|-----------------|--------|----------|-----|
+| Marginal (<0.18%) | 4 | 50% | -$11.00 |
+| Good (0.18-0.30%) | 3 | 100% | +$8.41 |
+| Strong (>0.30%) | 1 | 100% | +$1.32 |
+
+**Lesson**: Signals just above threshold are noise. Raised threshold from 0.15% to 0.20%.
+
+### Paper Trading Results (After Threshold Fix)
+
+| Metric | Value |
+|--------|-------|
+| Trades (0.20%+ signals) | 10 |
+| Win Rate | 100% (10/10) |
+| Total P&L | +$18.26 |
+| Avg P&L/Trade | +$1.83 |
+
+### Key Parameters
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Momentum threshold | 0.20% | Marginal signals (<0.18%) were losing |
+| Entry window | 2-12 min before settlement | Too early = uncertain, too late = bad prices |
+| Position size | $10 per trade | Fixed size for validation |
+| Max entry price | $0.90 | Avoid expensive contracts with low upside |
+
+### Paper Trader Architecture
+
+```
+scripts/paper_trade_15m.py
+  -> BTC15MClient — market discovery
+  -> EnhancedMarketData — multi-exchange BTC price
+  -> TradeDatabase — SQLite at data/paper_trades_15m.db
+```
+
+### Statistical Validation Plan
+
+| Milestone | Trades | Action |
+|-----------|--------|--------|
+| Current | 10 | Continue collecting |
+| First test | 50 | Wilson CI analysis |
+| Final verdict | 100 | High-confidence decision |
 
 ---
 
@@ -358,6 +430,14 @@ Both are needed because Kalshi API is intermittent (returns "No active events" ~
 - **Multi-exchange median is critical**: BTC can differ $50-100 across exchanges. BRTI settles on aggregated price, so single-exchange would cause systematic mispricing.
 - **Python stdout buffering**: Use `python -u` flag when running in background to see real-time output.
 - **Windows persistent processes**: Use `powershell Start-Process -WindowStyle Hidden` to launch truly detached background processes that survive terminal closure.
+
+### From Building the 15-Minute Momentum Paper Trader (Feb 7, 2026)
+- **Backtest thresholds need live validation**: 0.15% looked good in backtest, but live trading showed marginal signals (0.15-0.18%) were coin flips. Always validate thresholds out-of-sample.
+- **Signal strength predicts success**: Stronger momentum signals (>0.20%) had 100% win rate; weak signals (<0.18%) had 50%. The edge is in conviction, not frequency.
+- **API rate limiting corrupts data**: Kalshi 429 errors caused hourly collector to record false settlements. Fixed by tracking API success and not changing events during failures.
+- **Increased polling intervals reduce errors**: Changed enhanced collector from 10s to 20s, hourly collector from 30s to 60s. Fewer API calls = fewer rate limit issues.
+- **Selection bias is real**: Choosing threshold based on same data used to validate is circular. The 0.20% threshold was picked BECAUSE it worked on first 7 trades. Need 50+ out-of-sample trades to confirm.
+- **100% win rate on small sample is suspicious**: 10/10 wins is great but could be luck. Jim Simons would want 50+ trades minimum before concluding the edge is real.
 
 ---
 
