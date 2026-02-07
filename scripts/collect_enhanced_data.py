@@ -429,8 +429,8 @@ def main():
     parser.add_argument(
         "--interval",
         type=int,
-        default=10,
-        help="Snapshot interval in seconds"
+        default=20,
+        help="Snapshot interval in seconds (default 20, higher = fewer API calls)"
     )
 
     args = parser.parse_args()

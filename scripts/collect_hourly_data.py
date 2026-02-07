@@ -39,9 +39,10 @@ class KXBTCDClient:
     def __init__(self):
         self.session = requests.Session()
         self.base_url = "https://api.elections.kalshi.com/trade-api/v2"
+        self.last_api_error = False  # Track API failures
 
-    def get_active_events(self, limit: int = 3) -> List[Dict]:
-        """Get currently open hourly events"""
+    def get_active_events(self, limit: int = 3) -> tuple:
+        """Get currently open hourly events. Returns (events, success)."""
         try:
             response = self.session.get(
                 f"{self.base_url}/events",
@@ -52,23 +53,34 @@ class KXBTCDClient:
                 }
             )
             response.raise_for_status()
-            return response.json().get("events", [])
+            self.last_api_error = False
+            return response.json().get("events", []), True
         except Exception as e:
-            print(f"Error fetching KXBTCD events: {e}")
-            return []
+            if "429" in str(e):
+                self.last_api_error = True
+                # Don't print every 429 - too noisy
+            else:
+                print(f"Error fetching KXBTCD events: {e}")
+                self.last_api_error = True
+            return [], False
 
-    def get_markets_for_event(self, event_ticker: str) -> List[Dict]:
-        """Get all strike markets for an event"""
+    def get_markets_for_event(self, event_ticker: str) -> tuple:
+        """Get all strike markets for an event. Returns (markets, success)."""
         try:
             response = self.session.get(
                 f"{self.base_url}/markets",
                 params={"event_ticker": event_ticker, "limit": 50}
             )
             response.raise_for_status()
-            return response.json().get("markets", [])
+            self.last_api_error = False
+            return response.json().get("markets", []), True
         except Exception as e:
-            print(f"Error fetching markets for {event_ticker}: {e}")
-            return []
+            if "429" in str(e):
+                self.last_api_error = True
+            else:
+                print(f"Error fetching markets for {event_ticker}: {e}")
+                self.last_api_error = True
+            return [], False
 
     def get_nearest_strikes(self, btc_price: float, limit: int = 5) -> List[Dict]:
         """
@@ -76,15 +88,15 @@ class KXBTCDClient:
 
         Returns the N strikes above and N strikes below current price.
         """
-        events = self.get_active_events(limit=1)
-        if not events:
+        events, success = self.get_active_events(limit=1)
+        if not events or not success:
             return []
 
         # Get all markets for nearest event
         event_ticker = events[0]["event_ticker"]
-        markets = self.get_markets_for_event(event_ticker)
+        markets, success = self.get_markets_for_event(event_ticker)
 
-        if not markets:
+        if not markets or not success:
             return []
 
         # Filter to active markets with valid strikes
@@ -355,7 +367,13 @@ class HourlyDataCollector:
                     continue
 
                 # Get active events
-                events = self.market_client.get_active_events(limit=5)
+                events, events_success = self.market_client.get_active_events(limit=5)
+                if not events_success:
+                    # API rate limited - keep current event, don't change anything
+                    print(f"[{now.strftime('%H:%M:%S')}] API rate limited, waiting...")
+                    time.sleep(interval * 2)  # Wait longer on rate limit
+                    continue
+
                 if not events:
                     print(f"[{now.strftime('%H:%M:%S')}] No active KXBTCD events")
                     time.sleep(interval)
@@ -364,12 +382,22 @@ class HourlyDataCollector:
                 # Sort events by close_time to get soonest first
                 # Need to get close_time from markets since events don't have it
                 events_with_close = []
+                api_failed = False
                 for evt in events:
                     evt_ticker = evt.get("event_ticker")
-                    markets = self.market_client.get_markets_for_event(evt_ticker)
+                    markets, markets_success = self.market_client.get_markets_for_event(evt_ticker)
+                    if not markets_success:
+                        api_failed = True
+                        break  # Don't continue if API is failing
                     if markets and markets[0].get("close_time"):
                         evt["close_time"] = markets[0]["close_time"]
                         events_with_close.append(evt)
+
+                if api_failed:
+                    # API rate limited - keep current event, don't change anything
+                    print(f"[{now.strftime('%H:%M:%S')}] API rate limited, keeping current event...")
+                    time.sleep(interval * 2)
+                    continue
 
                 if not events_with_close:
                     print(f"[{now.strftime('%H:%M:%S')}] No events with close times")
@@ -383,12 +411,26 @@ class HourlyDataCollector:
                 event = events_with_close[0]
                 event_ticker = event.get("event_ticker")
 
-                # Check for event transition
+                # Check for event transition - only if we have a VALID new event
                 if self.current_event_ticker != event_ticker:
-                    # Record settlements for previous event
+                    # Verify the new event is actually closer (not an API glitch)
+                    # Only record settlement if the current event's close time has passed
                     if self.current_event_id:
-                        print(f"\n  [Event {self.current_event_ticker} settled]")
-                        self._record_settlements(self.current_event_id, btc_price)
+                        # Get current time in UTC
+                        now_utc = datetime.now(timezone.utc)
+                        # Parse the new event's close time
+                        new_close = event.get("close_time", "")
+                        if new_close:
+                            new_close_dt = datetime.fromisoformat(new_close.replace("Z", "+00:00"))
+                            # Only transition if the new event closes AFTER now (it's the actual next event)
+                            if new_close_dt > now_utc:
+                                print(f"\n  [Event {self.current_event_ticker} settled]")
+                                self._record_settlements(self.current_event_id, btc_price)
+                            else:
+                                # Skip - this is likely stale data
+                                print(f"[{now.strftime('%H:%M:%S')}] Skipping stale event transition")
+                                time.sleep(interval)
+                                continue
 
                     # Start tracking new event
                     self.current_event_ticker = event_ticker
@@ -396,7 +438,12 @@ class HourlyDataCollector:
                     print(f"\n  [New event: {event_ticker}]")
 
                 # Get markets nearest to current price
-                markets = self.market_client.get_markets_for_event(event_ticker)
+                markets, markets_success = self.market_client.get_markets_for_event(event_ticker)
+                if not markets_success:
+                    print(f"[{now.strftime('%H:%M:%S')}] API rate limited fetching markets...")
+                    time.sleep(interval * 2)
+                    continue
+
                 valid_markets = [
                     m for m in markets
                     if m.get("status") == "active" and m.get("floor_strike", 0) > 0
@@ -490,8 +537,8 @@ def main():
     parser.add_argument(
         "--interval",
         type=int,
-        default=30,
-        help="Snapshot interval in seconds"
+        default=60,
+        help="Snapshot interval in seconds (default 60, higher = fewer API calls)"
     )
     parser.add_argument(
         "--strikes",
