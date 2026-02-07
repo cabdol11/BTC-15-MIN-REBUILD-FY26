@@ -318,7 +318,7 @@ class HourlyDataAnalyzer:
         print(f"Total snapshots: {summary['total_snapshots']}")
 
         if summary['settled_markets'] < 20:
-            print(f"\n⚠️  Not enough data yet. Need at least 50+ settled markets.")
+            print(f"\n[!] Not enough data yet. Need at least 50+ settled markets.")
             print(f"   Current: {summary['settled_markets']} settled markets")
             print(f"   Keep the collector running!")
             return
@@ -359,17 +359,17 @@ class HourlyDataAnalyzer:
 
         strategies = self.calculate_optimal_strike_strategy()
         for row in strategies:
-            profitable = "YES ✓" if row["profitable"] else "NO ✗"
+            profitable = "YES" if row["profitable"] else "NO"
             print(
                 f"{row['strategy']:<15} {row['trades']:<8} "
                 f"{row['win_rate']:.1%}      ${row['avg_net_pnl']:+.3f}       {profitable}"
             )
-            print(f"  → {row['description']}")
+            print(f"  -> {row['description']}")
 
         if strategies:
             profitable_strats = [s for s in strategies if s["profitable"]]
             if not profitable_strats:
-                print(f"\n  ⚠️  NO STRATEGIES ARE PROFITABLE AFTER COSTS!")
+                print(f"\n  [!] NO STRATEGIES ARE PROFITABLE AFTER COSTS!")
             else:
                 print(f"\n  Found {len(profitable_strats)} profitable strategy(s).")
 

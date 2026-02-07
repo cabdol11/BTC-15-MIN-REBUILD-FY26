@@ -427,7 +427,7 @@ class EnhancedDataAnalyzer:
         print(f"Avg exchange spread: {summary['avg_exchange_spread']*100:.3f}%")
 
         if summary['settled_markets'] < 20:
-            print(f"\n⚠️  Need 50+ settled markets for reliable analysis.")
+            print(f"\n[!] Need 50+ settled markets for reliable analysis.")
             print(f"   Current: {summary['settled_markets']}")
             return
 
@@ -436,7 +436,7 @@ class EnhancedDataAnalyzer:
         print("-" * 75)
         session_data = self.analyze_by_session()
         for row in session_data:
-            sig = "✓ SIG" if row["is_significant"] else ""
+            sig = "[SIG]" if row["is_significant"] else ""
             print(
                 f"{row['session']:<8} | {row['samples']:>4} samples | "
                 f"UP: {row['up_rate']:.1%} [{row['ci_lower']:.0%}-{row['ci_upper']:.0%}] | "
@@ -489,7 +489,7 @@ class EnhancedDataAnalyzer:
         for row in edge_data:
             ci = f"{row['ci_lower']:.0%}-{row['ci_upper']:.0%}"
             if row["profitable"] and row["is_significant"]:
-                status = "PROFITABLE ✓"
+                status = "PROFITABLE"
             elif row["profitable"]:
                 status = "promising"
             else:
@@ -500,22 +500,22 @@ class EnhancedDataAnalyzer:
                 f"{row['win_rate']:>6.1%} {ci:>12} "
                 f"${row['avg_net_pnl']:>+8.3f} {status:>12}"
             )
-            print(f"  └─ {row['description']}")
+            print(f"  -> {row['description']}")
 
         # Final verdict
         print(f"\n## VERDICT")
         print("-" * 75)
         profitable_sig = [r for r in edge_data if r["profitable"] and r["is_significant"]]
         if profitable_sig:
-            print(f"✓ Found {len(profitable_sig)} statistically significant profitable strategy(s)!")
+            print(f"[+] Found {len(profitable_sig)} statistically significant profitable strategy(s)!")
             print(f"  Ready for paper trading validation.")
         else:
             profitable_any = [r for r in edge_data if r["profitable"]]
             if profitable_any:
-                print(f"⚠️  {len(profitable_any)} strategy(s) show profit but NOT statistically significant.")
+                print(f"[?] {len(profitable_any)} strategy(s) show profit but NOT statistically significant.")
                 print(f"  Need more data to confirm edge is real.")
             else:
-                print(f"✗ NO profitable strategies found after costs.")
+                print(f"[-] NO profitable strategies found after costs.")
                 print(f"  Do NOT trade until we find positive expected value.")
 
         print("\n" + "=" * 75)

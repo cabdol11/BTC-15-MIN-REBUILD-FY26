@@ -41,11 +41,12 @@ Kalshi cryptocurrency trading system targeting:
 - **KXBTC15M**: 15-minute Bitcoin up/down markets
 - **KXBTCD**: Hourly Bitcoin strike markets
 
-## Current Phase: Data Collection
+## Current Phase: Paper Trading (KXBTCD Hourly ATM YES)
 
-**Status**: Gathering statistical evidence before deploying capital.
+**Status**: Paper trader running 7-day validation. Hourly data analysis showed 79.4% win rate, +17.1% edge on ATM YES strikes. Now validating out-of-sample with live paper trading.
 
-We learned the hard way that trading on untested heuristics leads to losses. Now we're doing it right.
+**Check progress**: `python scripts/check_paper_trader.py`
+**Kill/proceed checkpoints**: 20 trades (quick kill), 50 trades (first test), 75-100 trades (final verdict)
 
 ---
 
@@ -57,6 +58,7 @@ We learned the hard way that trading on untested heuristics leads to losses. Now
 |-----------|----------|----------|---------|
 | Enhanced 15-min | `data/enhanced_markets.db` | 10s | Primary strategy data |
 | Hourly Strikes | `data/hourly_markets.db` | 30s | Volatility/strike analysis |
+| Hourly Paper Trader | `data/paper_trades_hourly.db` | 30s | ATM YES paper trading |
 
 ### Data Points Captured (Simons-Grade)
 
@@ -181,6 +183,10 @@ After evaluating our approach through Simons' lens, we identified fatal flaws:
 - `scripts/analyze_hourly_data.py` - Strike distance and volatility analysis
 - `scripts/analyze_data.py` - Basic analysis
 
+### Paper Trading
+- `scripts/paper_trade_hourly.py` - KXBTCD hourly ATM YES paper trader (active)
+- `scripts/check_paper_trader.py` - Status checker for paper trading DB
+
 ### Trading (On Hold)
 - `src/strategy/btc_15m.py` - Core strategy logic
 - `scripts/trade_btc_15m.py` - V8.1 trading script
@@ -207,7 +213,22 @@ python scripts/analyze_enhanced_data.py
 python scripts/analyze_hourly_data.py
 ```
 
-### Trading (Only After Statistical Validation)
+### Paper Trading (KXBTCD Hourly ATM YES)
+```bash
+# Launch paper trader (runs as persistent background process)
+# Use --max-hours to auto-stop (168h = 7 days)
+python -u scripts/paper_trade_hourly.py --interval 30 --entry-window 55 25 --max-hours 168
+
+# Check paper trader status
+python scripts/check_paper_trader.py
+python scripts/check_paper_trader.py --trades 20    # last 20 trades
+python scripts/check_paper_trader.py --sessions      # all sessions
+
+# Tail the log (when running as background process)
+powershell -Command "Get-Content data/paper_trader.log -Tail 20 -Wait"
+```
+
+### 15-min Trading (On Hold)
 ```bash
 # Paper trading - DO NOT USE until analysis shows positive EV
 python scripts/trade_btc_15m.py --capital 1000
@@ -217,25 +238,25 @@ python scripts/trade_btc_15m.py --capital 1000
 
 ## Milestones
 
-### Phase 1: Data Collection (Current)
+### Phase 1: Data Collection
 - [x] Build multi-exchange price feed
 - [x] Add funding rate collection
 - [x] Add ETH correlation data
 - [x] Add session/time context
 - [x] Build statistical analysis framework
-- [ ] Collect 50+ settled 15-min markets
-- [ ] Collect 100+ settled hourly strikes
+- [x] Collect 100+ settled hourly strikes
 
 ### Phase 2: Analysis
-- [ ] Identify statistically significant patterns
-- [ ] Calculate net EV after all costs
-- [ ] Find profitable scenarios (if any exist)
-- [ ] Validate out-of-sample
+- [x] Identify statistically significant patterns (KXBTCD ATM YES: 79.4% WR)
+- [x] Calculate net EV after all costs (+17.1% edge after 0.7% fee)
+- [x] Find profitable scenarios: ATM YES strikes 0-0.5% above spot
+- [ ] Validate out-of-sample (paper trading in progress)
 
-### Phase 3: Paper Trading
-- [ ] Implement strategy based on proven patterns
-- [ ] Paper trade 100+ markets
-- [ ] Verify live results match backtest
+### Phase 3: Paper Trading (Current — KXBTCD Hourly ATM YES)
+- [x] Implement paper trader based on proven ATM YES pattern
+- [ ] Paper trade 75-100 markets (7-day run started Feb 7)
+- [ ] Verify live results match backtest (79.4% WR, +17.1% edge)
+- [ ] Decision: proceed to live or kill strategy
 
 ### Phase 4: Live Trading
 - [ ] Start with minimal capital ($100)
@@ -243,6 +264,75 @@ python scripts/trade_btc_15m.py --capital 1000
 - [ ] Continuous monitoring and adjustment
 
 ---
+
+## KXBTCD Hourly ATM YES Strategy
+
+### The Edge (From Analysis of 175+ Settled Strikes)
+
+- **Strategy**: Buy YES on strikes 0-0.5% above current BTC spot
+- **Win condition**: BTC >= strike price at hourly settlement
+- **Backtest**: 79.4% win rate, +17.1% edge after fees
+- **Fee**: 0.7% on full payout (only charged on wins)
+- **ATM logic**: Strikes just above spot have high probability of being reached but are priced below fair value
+
+### Paper Trader Architecture
+
+```
+scripts/paper_trade_hourly.py
+  -> KXBTCDClient (from collect_hourly_data.py) — event/market discovery
+  -> EnhancedMarketData (market_data.py) — multi-exchange BTC price
+  -> PriceFeed (price_feed.py) — fallback price source
+  -> TradeDatabase — SQLite at data/paper_trades_hourly.db
+```
+
+### Key Parameters
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Entry window | 55-25 min before settlement | Too early = ATM may invalidate, too late = edge consumed |
+| ATM range | 0-0.5% above spot | From analysis: optimal distance band |
+| Position sizing | 10% Kelly fraction | Conservative for paper validation |
+| Max per trade | $50 | Limits single-trade risk |
+| Max concurrent | 3 | Capital efficiency |
+| Daily loss limit | $100 | Circuit breaker |
+| Min edge | 5% | Assumed win rate - ask price |
+| Max spread | $0.10 | Liquidity filter |
+| Circuit breaker | 5 consecutive losses | Auto-halt on regime change |
+
+### KXBTCDClient API Gotcha
+
+The `KXBTCDClient` methods (`get_active_events`, `get_markets_for_event`) return **tuples `(data, success_bool)`** in the compiled bytecache, but the `.py` source shows plain list returns. The `_unpack()` helper handles both:
+
+```python
+def _unpack(result):
+    if isinstance(result, tuple):
+        return result[0]
+    return result
+```
+
+Always wrap KXBTCDClient calls with `_unpack()`.
+
+### Settlement Detection
+
+Two mechanisms:
+1. `minutes_left <= 0` — event still visible but past settlement time
+2. Event disappears from `get_active_events()` — Kalshi removed it post-settlement
+
+Both are needed because Kalshi API is intermittent (returns "No active events" ~40% of cycles).
+
+### P&L Math
+
+- **Win**: `(1.0 - entry_price) * contracts - (1.0 * contracts * 0.007)`
+- **Loss**: `-entry_price * contracts` (no fee on losses)
+- **Capital flow**: cost deducted on entry, `cost + net_pnl` returned on settlement
+
+### Statistical Validation Plan
+
+| Milestone | Trades | Duration | Action |
+|-----------|--------|----------|--------|
+| Quick kill | 20 | ~1.5 days | Abort if WR < 40% |
+| First test | 50 | ~3 days | Wilson CI lower bound > 55% = proceed |
+| Final verdict | 75-100 | 5-7 days | High-confidence decision |
 
 ## Important Lessons
 
@@ -259,6 +349,15 @@ python scripts/trade_btc_15m.py --capital 1000
 - **Multiple data sources** - Don't trust single exchange
 - **Time context** - Sessions behave differently
 - **Sentiment data** - Funding rates have predictive value
+
+### From Building the Hourly Paper Trader (Feb 7, 2026)
+- **`.pyc` vs `.py` mismatch**: Python bytecache can diverge from source. Always test with actual imports, not just reading source.
+- **Kalshi API intermittency**: `get_active_events()` returns empty ~40% of cycles — not an error, just API flakiness. Don't panic on "No active events" lines.
+- **Entry window matters**: Default 50-35 min was too narrow in practice. 55-25 min captures more opportunities without hurting edge.
+- **Kalshi settlement fee is 0.7%** (not 1% as earlier assumed). Confirmed from `config/settings.py` `SETTLEMENT_FEE_RATE = 0.007`.
+- **Multi-exchange median is critical**: BTC can differ $50-100 across exchanges. BRTI settles on aggregated price, so single-exchange would cause systematic mispricing.
+- **Python stdout buffering**: Use `python -u` flag when running in background to see real-time output.
+- **Windows persistent processes**: Use `powershell Start-Process -WindowStyle Hidden` to launch truly detached background processes that survive terminal closure.
 
 ---
 
@@ -304,6 +403,16 @@ These rules apply once we have statistically validated strategies:
 - Distance from strike over time
 - Implied probability at each strike
 
+### paper_trades_hourly.db
+
+**paper_trades table:**
+- Entry: session_id, event_ticker, market_ticker, strike_price, side, contracts, entry_price, entry_time, entry_spot_price, distance_pct, implied_prob, minutes_left_at_entry
+- Multi-exchange: coinbase_price, kraken_price, bitstamp_price, gemini_price, exchange_spread
+- Settlement: settled, settlement_time, settlement_price, won, gross_pnl, fee, net_pnl, capital_at_entry
+
+**sessions table:**
+- id (UUID), start_time, end_time, initial_capital, final_capital, total_trades, wins, losses, net_pnl
+
 ---
 
 ## Quotes to Remember
@@ -316,4 +425,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 5, 2026 - Shifted to data-first quantitative approach*
+*Last updated: Feb 7, 2026 - KXBTCD hourly ATM YES paper trader running 7-day validation*
