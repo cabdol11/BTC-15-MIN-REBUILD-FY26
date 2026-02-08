@@ -48,9 +48,9 @@ Kalshi cryptocurrency trading system targeting:
 
 | Metric | Value |
 |--------|-------|
-| Live Record | 33W / 2L / 1 Stop (94.3%) |
-| Total P&L | +$81.08 |
-| Account Balance | $313.91 |
+| Live Record | 34W / 2L / 1 Stop (91.9%) |
+| Total P&L | +$85.08 |
+| Account Balance | $317.19 |
 | Position Size | $50 per trade |
 | Kill Switch | 3 consecutive losses |
 | Stop Loss | DISABLED |
@@ -632,4 +632,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 8, 2026 - LIVE TRADING ACTIVE: 33W/2L/1Stop (94.3%), +$81.08, Balance $313.91*
+*Last updated: Feb 8, 2026 - LIVE TRADING ACTIVE: 34W/2L/1Stop (91.9%), +$85.08, Balance $317.19*
