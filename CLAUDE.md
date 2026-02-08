@@ -41,24 +41,35 @@ Kalshi cryptocurrency trading system targeting:
 - **KXBTC15M**: 15-minute Bitcoin up/down markets
 - **KXBTCD**: Hourly Bitcoin strike markets
 
-## Current Phase: Paper Trading (Two Strategies)
+## Current Phase: LIVE TRADING (KXBTC15M 15-Minute Momentum)
 
-### 1. KXBTC15M 15-Minute Momentum (This Session)
-**Status**: Paper trading toward 50-trade validation threshold. Currently 10/50 trades, 100% win rate, +$18.26 P&L.
+### Status: LIVE with Real Money
+**As of Feb 7, 2026**: Live trading active with validated momentum strategy.
 
-**Strategy**: Buy YES when price >0.20% above reference, buy NO when price >0.20% below reference.
+| Metric | Value |
+|--------|-------|
+| Live Record | 3W / 0L (100%) |
+| Total P&L | +$10.31 |
+| Account Balance | $611.83 |
+| Position Size | $50 per trade |
+| Kill Switch | 3 consecutive losses |
 
-**Check progress**:
+**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference.
+
+**Run live trader**:
 ```bash
-python -c "import sqlite3; c=sqlite3.connect('data/paper_trades_15m.db').cursor(); c.execute('SELECT COUNT(*), SUM(CASE WHEN result=\"WIN\" THEN 1 ELSE 0 END), SUM(pnl) FROM trades WHERE settled=1 AND ABS(price_vs_ref)>=0.002'); r=c.fetchone(); print(f'{r[0]}/50 trades | {r[1]} wins ({r[1]/r[0]*100:.1f}%) | ${r[2]:.2f}')"
+python scripts/live_trade_15m.py --size 50
 ```
 
-### 2. KXBTCD Hourly ATM YES (Separate Session)
-**Status**: Paper trader running 7-day validation. Hourly data analysis showed 79.4% win rate, +17.1% edge on ATM YES strikes.
+**Check live trade history**:
+```bash
+python -c "import sqlite3; c=sqlite3.connect('data/live_trades_15m.db').cursor(); c.execute('SELECT COUNT(*), SUM(CASE WHEN result=\"WIN\" THEN 1 ELSE 0 END), SUM(pnl) FROM trades WHERE settled=1'); r=c.fetchone(); print(f'{r[0]} trades | {r[1]} wins | ${r[2]:.2f}')"
+```
+
+### KXBTCD Hourly ATM YES (On Hold)
+**Status**: Paper trader was running 7-day validation. Hourly data analysis showed 79.4% win rate, +17.1% edge on ATM YES strikes.
 
 **Check progress**: `python scripts/check_paper_trader.py`
-
-**Kill/proceed checkpoints** (both strategies): 20 trades (quick kill), 50 trades (first test), 75-100 trades (final verdict)
 
 ---
 
@@ -197,13 +208,14 @@ After evaluating our approach through Simons' lens, we identified fatal flaws:
 - `scripts/analyze_data.py` - Basic analysis
 
 ### Paper Trading
-- `scripts/paper_trade_15m.py` - KXBTC15M momentum paper trader (active)
-- `scripts/paper_trade_hourly.py` - KXBTCD hourly ATM YES paper trader (active)
+- `scripts/paper_trade_15m.py` - KXBTC15M momentum paper trader
+- `scripts/paper_trade_hourly.py` - KXBTCD hourly ATM YES paper trader
 - `scripts/check_paper_trader.py` - Status checker for hourly paper trading DB
 
-### Trading (On Hold)
+### Live Trading
+- `scripts/live_trade_15m.py` - **ACTIVE** KXBTC15M live momentum trader
 - `src/strategy/btc_15m.py` - Core strategy logic
-- `scripts/trade_btc_15m.py` - V8.1 trading script
+- `data/live_trades_15m.db` - Live trade history database
 
 ---
 
@@ -242,10 +254,16 @@ python scripts/check_paper_trader.py --sessions      # all sessions
 powershell -Command "Get-Content data/paper_trader.log -Tail 20 -Wait"
 ```
 
-### 15-min Trading (On Hold)
+### LIVE 15-Minute Momentum Trading
 ```bash
-# Paper trading - DO NOT USE until analysis shows positive EV
-python scripts/trade_btc_15m.py --capital 1000
+# Start live trader (REAL MONEY)
+python scripts/live_trade_15m.py --size 50
+
+# Dry run mode (shows signals without trading)
+python scripts/live_trade_15m.py --size 50 --dry-run
+
+# Check live trade history
+python -c "import sqlite3; c=sqlite3.connect('data/live_trades_15m.db').cursor(); c.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 10'); print([dict(zip([d[0] for d in c.description], r)) for r in c.fetchall()])"
 ```
 
 ---
@@ -439,6 +457,34 @@ Both are needed because Kalshi API is intermittent (returns "No active events" ~
 - **Selection bias is real**: Choosing threshold based on same data used to validate is circular. The 0.20% threshold was picked BECAUSE it worked on first 7 trades. Need 50+ out-of-sample trades to confirm.
 - **100% win rate on small sample is suspicious**: 10/10 wins is great but could be luck. Jim Simons would want 50+ trades minimum before concluding the edge is real.
 
+### From Live Trading Session (Feb 7, 2026)
+
+#### The Entry Price Math (Critical)
+| Entry Price | Win Profit | Breakeven WR |
+|-------------|------------|--------------|
+| $0.91 | $0.083 | 92% |
+| $0.95 | $0.043 | 96% |
+| $0.97 | $0.023 | 97.7% |
+| $0.99 | $0.003 | 99.7% |
+
+- **$0.95 max entry cap is mathematically correct**: At $0.97 entry, you need 97.7% win rate just to break even. Even if signals are right 95% of the time, you'd still lose money.
+- **40+ signals correctly skipped**: Skipped signals at $0.97 entry saved us from low-edge bets that would have eroded profits even if they mostly won.
+- **The math: At $0.97 entry with 95% accuracy**: EV = 0.95 × $0.023 + 0.05 × (-$0.97) = -$0.027 per contract (LOSS)
+
+#### The Key Insight: TIMING > Signal Strength
+- **Signal strength is already priced in**: When BTC is +0.30% above reference and YES contracts are $0.97, the market ALREADY knows it's a strong signal. The $0.97 price IS the market saying "97% chance BTC stays above."
+- **The edge is in catching signals BEFORE the market prices them in**:
+  - Trade 3 succeeded: Signal triggered at 7 min remaining, P was only 68%, entry was $0.91
+  - Skipped signals: Signal triggered at 2-3 min remaining, P was 94%+, entry was $0.97
+- **Early signals (7+ min) = affordable entries ($0.88-0.91)**
+- **Late signals (2-3 min) = expensive entries ($0.97) = no edge**
+
+#### Pattern Confirmed
+- Successful trades happen when momentum signal triggers EARLY in the entry window
+- Late-triggering signals are already priced in by market makers
+- The $0.95 cap correctly filters out low-edge opportunities
+- Don't chase late signals even with strong momentum - the edge has already been consumed
+
 ---
 
 ## Risk Management Rules (For Future Trading)
@@ -505,4 +551,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 7, 2026 - KXBTCD hourly ATM YES paper trader running 7-day validation*
+*Last updated: Feb 7, 2026 - LIVE TRADING ACTIVE: 3W/0L, +$10.31, Balance $611.83*

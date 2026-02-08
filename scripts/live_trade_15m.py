@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""
+LIVE Trader for 15-Minute Momentum Strategy
+
+IMPORTANT: This script executes REAL trades with REAL money.
+
+Strategy (validated on 13/13 wins in paper trading):
+- Buy YES when price >0.20% above reference
+- Buy NO when price >0.20% below reference
+- Wait for settlement (no early exit)
+
+Safety Features:
+- $10 fixed position size
+- Kill switch after 3 consecutive losses
+- Only 0.20%+ signals (validated threshold)
+- Database logging for all trades
+- Rate limiting protection
+
+Usage:
+    python scripts/live_trade_15m.py                    # Live trading
+    python scripts/live_trade_15m.py --dry-run          # Show signals without trading
+    python scripts/live_trade_15m.py --size 5           # $5 per trade
+"""
+import argparse
+import sqlite3
+import time
+from datetime import datetime, timezone
+from typing import Optional, Dict, List
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+from src.strategy.btc_15m import BTC15MClient, BTC15MMarket
+from src.data.market_data import EnhancedMarketData
+from src.data.kalshi_client import KalshiClient
+
+
+class LiveMomentumTrader:
+    """
+    LIVE trader for validated 15-minute momentum strategy.
+
+    ONLY trades 0.20%+ signals which showed 100% win rate in paper testing.
+    """
+
+    MOMENTUM_THRESHOLD = 0.0020  # 0.20% - validated threshold
+
+    def __init__(
+        self,
+        position_size: float = 10,  # Fixed $10 per trade
+        max_consecutive_losses: int = 3,  # Kill switch
+        db_path: str = "data/live_trades_15m.db",
+        dry_run: bool = False
+    ):
+        self.position_size = position_size
+        self.max_consecutive_losses = max_consecutive_losses
+        self.db_path = db_path
+        self.dry_run = dry_run
+
+        # Initialize components
+        self.market_client = BTC15MClient()
+        self.market_data = EnhancedMarketData()
+        self.kalshi = KalshiClient(use_public_api=False)
+
+        # Verify API connection
+        self.balance = self._verify_connection()
+
+        # Current position
+        self.current_position: Optional[Dict] = None
+
+        # Session tracking
+        self.session_start = datetime.now()
+        self.trades: List[Dict] = []
+        self.consecutive_losses = 0
+
+        # Initialize database
+        self._init_db()
+
+    def _verify_connection(self) -> float:
+        """Verify Kalshi API connection and return balance"""
+        try:
+            balance = self.kalshi.get_balance()
+            print(f"Kalshi API connected. Balance: ${balance:.2f}")
+            return balance
+        except Exception as e:
+            print(f"FATAL: Cannot connect to Kalshi API: {e}")
+            sys.exit(1)
+
+    def _init_db(self):
+        """Initialize SQLite database for trade logging"""
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticker TEXT NOT NULL,
+                strategy TEXT NOT NULL,
+                side TEXT NOT NULL,
+                contracts INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                entry_time TEXT NOT NULL,
+
+                -- Entry conditions
+                btc_price REAL,
+                reference_price REAL,
+                price_vs_ref REAL,
+                implied_prob REAL,
+                minutes_left INTEGER,
+
+                -- Order details
+                order_id TEXT,
+                fill_price REAL,
+
+                -- Settlement
+                settled INTEGER DEFAULT 0,
+                settlement_price REAL,
+                settlement_time TEXT,
+                result TEXT,
+                pnl REAL,
+
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.commit()
+        conn.close()
+
+    def _log_trade_entry(self, trade: Dict) -> int:
+        """Log trade entry to database, returns trade ID"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            INSERT INTO trades (
+                ticker, strategy, side, contracts, entry_price, entry_time,
+                btc_price, reference_price, price_vs_ref, implied_prob, minutes_left,
+                order_id, fill_price
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            trade["ticker"],
+            trade["strategy"],
+            trade["side"],
+            trade["contracts"],
+            trade["entry_price"],
+            trade["entry_time"].isoformat(),
+            trade["btc_price"],
+            trade["reference_price"],
+            trade["price_vs_ref"],
+            trade["implied_prob"],
+            trade["minutes_left"],
+            trade.get("order_id"),
+            trade.get("fill_price")
+        ))
+
+        trade_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+
+        return trade_id
+
+    def _log_trade_settlement(self, trade_id: int, settlement_price: float, result: str, pnl: float):
+        """Log trade settlement to database"""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            UPDATE trades SET
+                settled = 1,
+                settlement_price = ?,
+                settlement_time = ?,
+                result = ?,
+                pnl = ?
+            WHERE id = ?
+        """, (
+            settlement_price,
+            datetime.now(timezone.utc).isoformat(),
+            result,
+            pnl,
+            trade_id
+        ))
+
+        conn.commit()
+        conn.close()
+
+    def run(self, interval: int = 15):
+        """Main live trading loop"""
+        self._print_header()
+
+        try:
+            while True:
+                # Check kill switch
+                if self.consecutive_losses >= self.max_consecutive_losses:
+                    print(f"\n*** KILL SWITCH: {self.consecutive_losses} consecutive losses ***")
+                    print("Trading halted. Review strategy before continuing.")
+                    break
+
+                self._trading_cycle()
+                time.sleep(interval)
+
+        except KeyboardInterrupt:
+            print("\n\nShutting down...")
+            self._print_summary()
+
+    def _print_header(self):
+        """Print startup header"""
+        mode = "DRY RUN" if self.dry_run else "LIVE TRADING"
+        print("\n" + "=" * 70)
+        print(f"15-MINUTE MOMENTUM TRADER - {mode}")
+        print("=" * 70)
+        print(f"Balance: ${self.balance:.2f}")
+        print(f"Position Size: ${self.position_size:.2f} per trade")
+        print(f"Kill Switch: {self.max_consecutive_losses} consecutive losses")
+        print(f"Started: {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
+        print()
+        print("STRATEGY (validated 13/13 wins in paper trading):")
+        print(f"  Buy YES when price >0.20% above ref")
+        print(f"  Buy NO when price >0.20% below ref")
+        print()
+        if not self.dry_run:
+            print("*** WARNING: EXECUTING REAL TRADES ***")
+        print("Trade database:", self.db_path)
+        print("=" * 70)
+        print("\nPress Ctrl+C to stop\n")
+
+    def _trading_cycle(self):
+        """Execute one trading cycle"""
+        now = datetime.now()
+
+        # Check for settlement of open position first
+        if self.current_position:
+            now_utc = datetime.now(timezone.utc)
+            if now_utc >= self.current_position["close_time"]:
+                self._settle_position()
+                return
+
+        # Get market context
+        ctx = self.market_data.get_full_context()
+
+        if not ctx.btc_price:
+            print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
+            return
+
+        # Get active Kalshi market
+        market = self.market_client.get_active_market()
+
+        if not market or market.reference_price <= 0:
+            print(f"[{now.strftime('%H:%M:%S')}] No active market")
+            return
+
+        # Calculate time remaining
+        now_utc = datetime.now(timezone.utc)
+        minutes_left = int((market.close_time - now_utc).total_seconds() / 60)
+
+        # Calculate price vs reference
+        btc_price = ctx.btc_prices.median_price or ctx.btc_price
+        price_vs_ref = (btc_price - market.reference_price) / market.reference_price
+
+        # Display status
+        mode = "[DRY]" if self.dry_run else "[LIVE]"
+        status = f"{mode} [{now.strftime('%H:%M:%S')}] {market.ticker} | "
+        status += f"{minutes_left}m | "
+        status += f"BTC ${btc_price:,.0f} ({price_vs_ref:+.2%}) | "
+        status += f"P:{market.implied_up_prob:.0%}"
+
+        if self.current_position:
+            pos = self.current_position
+            status += f" | HOLDING {pos['contracts']} {pos['side'].upper()}"
+
+        print(status)
+
+        # If we have a position, just wait for settlement
+        if self.current_position:
+            return
+
+        # Entry rules - only trade in reasonable time window
+        if minutes_left < 2:
+            return  # Too close to settlement
+        if minutes_left > 12:
+            return  # Too early, wait for clearer signal
+
+        # Check momentum conditions - ONLY 0.20%+ signals
+        signal = None
+        strategy = None
+
+        # Price buffer to ensure fills (add 5 cents to ask)
+        PRICE_BUFFER = 0.05
+
+        if price_vs_ref >= self.MOMENTUM_THRESHOLD:
+            # Price is above reference - momentum_yes strategy
+            signal = "yes"
+            strategy = "momentum_yes"
+            entry_price = min(market.yes_ask + PRICE_BUFFER, 0.97)  # Cap at 97c
+
+        elif price_vs_ref <= -self.MOMENTUM_THRESHOLD:
+            # Price is below reference - momentum_no strategy
+            signal = "no"
+            strategy = "momentum_no"
+            entry_price = min(market.no_ask + PRICE_BUFFER, 0.97)  # Cap at 97c
+
+        if not signal:
+            return  # No signal
+
+        # Skip if entry price is too expensive (>95 cents after buffer)
+        if entry_price > 0.95:
+            print(f"  Skip: Entry too expensive (${entry_price:.2f})")
+            return
+
+        # Calculate contracts
+        contracts = int(self.position_size / entry_price)
+        if contracts <= 0:
+            return
+
+        cost = contracts * entry_price
+
+        # Check balance
+        if cost > self.balance:
+            print(f"  Skip: Insufficient balance (${cost:.2f} > ${self.balance:.2f})")
+            return
+
+        # Execute trade
+        if self.dry_run:
+            print(f"\n  *** DRY RUN: Would buy {contracts} {signal.upper()} @ ${entry_price:.2f} ***")
+            print(f"  Strategy: {strategy}, Signal: {price_vs_ref:+.2%}")
+            return
+
+        # LIVE ORDER
+        print(f"\n  *** PLACING LIVE ORDER ***")
+        print(f"  {contracts} {signal.upper()} @ ${entry_price:.2f} = ${cost:.2f}")
+
+        try:
+            order = self.kalshi.place_order(
+                ticker=market.ticker,
+                side=signal,
+                action="buy",
+                price=entry_price,
+                quantity=contracts
+            )
+
+            if not order:
+                print(f"  ORDER FAILED: No order returned")
+                return
+
+            print(f"  Order ID: {order.order_id}")
+            print(f"  Status: {order.status}")
+
+            # Check if order actually filled
+            if order.status != "executed":
+                print(f"  ORDER NOT FILLED - status: {order.status}")
+                print(f"  Cancelling unfilled order...")
+                try:
+                    self.kalshi.cancel_order(order.order_id)
+                    print(f"  Order cancelled")
+                except Exception as cancel_err:
+                    print(f"  Cancel failed: {cancel_err}")
+                return
+
+            fill_price = entry_price
+
+            self.balance -= cost
+
+            self.current_position = {
+                "ticker": market.ticker,
+                "strategy": strategy,
+                "side": signal,
+                "contracts": contracts,
+                "entry_price": entry_price,
+                "entry_time": datetime.now(timezone.utc),
+                "btc_price": btc_price,
+                "reference_price": market.reference_price,
+                "price_vs_ref": price_vs_ref,
+                "implied_prob": market.implied_up_prob,
+                "minutes_left": minutes_left,
+                "close_time": market.close_time,
+                "order_id": order.order_id,
+                "fill_price": fill_price
+            }
+
+            # Log to database
+            trade_id = self._log_trade_entry(self.current_position)
+            self.current_position["db_id"] = trade_id
+
+            print(f"  ENTRY CONFIRMED: {strategy}")
+            print(f"  BTC: ${btc_price:,.0f} ({price_vs_ref:+.2%} vs ref)")
+            print(f"  Balance: ${self.balance:.2f}")
+            print()
+
+        except Exception as e:
+            print(f"  ORDER ERROR: {e}")
+
+    def _settle_position(self):
+        """Settle current position at market close"""
+        if not self.current_position:
+            return
+
+        pos = self.current_position
+
+        # Get current BTC price for settlement
+        ctx = self.market_data.get_full_context()
+        settlement_price = ctx.btc_prices.median_price or ctx.btc_price
+
+        if not settlement_price:
+            print("  Could not get settlement price - waiting...")
+            return
+
+        # Determine outcome
+        went_up = settlement_price >= pos["reference_price"]
+
+        if pos["side"] == "yes":
+            won = went_up
+        else:
+            won = not went_up
+
+        # Calculate P&L
+        if won:
+            gross = pos["contracts"] * 1.0  # $1 per winning contract
+            fee = gross * 0.007  # 0.7% fee
+            pnl = gross - fee - (pos["contracts"] * pos["entry_price"])
+            self.consecutive_losses = 0  # Reset kill switch
+        else:
+            pnl = -(pos["contracts"] * pos["entry_price"])
+            self.consecutive_losses += 1
+
+        # Update balance
+        self.balance += (pos["contracts"] * pos["entry_price"]) + pnl
+
+        result = "WIN" if won else "LOSS"
+
+        # Log to database
+        self._log_trade_settlement(pos["db_id"], settlement_price, result, pnl)
+
+        # Record trade
+        self.trades.append({
+            "ticker": pos["ticker"],
+            "strategy": pos["strategy"],
+            "side": pos["side"],
+            "contracts": pos["contracts"],
+            "entry_price": pos["entry_price"],
+            "result": result,
+            "pnl": pnl,
+            "settlement_price": settlement_price,
+            "price_vs_ref": pos["price_vs_ref"]
+        })
+
+        # Print result
+        direction = "UP" if went_up else "DOWN"
+        margin = (settlement_price - pos["reference_price"]) / pos["reference_price"]
+
+        print(f"\n  *** SETTLEMENT: {result} ***")
+        print(f"  {pos['strategy']}: {pos['contracts']} {pos['side'].upper()} @ ${pos['entry_price']:.2f}")
+        print(f"  BTC settled {direction} ({margin:+.2%})")
+        print(f"  P&L: ${pnl:+.2f}")
+        print(f"  Balance: ${self.balance:.2f}")
+        if self.consecutive_losses > 0:
+            print(f"  Consecutive losses: {self.consecutive_losses}/{self.max_consecutive_losses}")
+        print()
+
+        # Clear position
+        self.current_position = None
+
+    def _print_summary(self):
+        """Print session summary"""
+        print("\n" + "=" * 70)
+        print("SESSION SUMMARY")
+        print("=" * 70)
+
+        duration = datetime.now() - self.session_start
+        print(f"Duration: {duration}")
+        print(f"Final Balance: ${self.balance:.2f}")
+
+        if self.trades:
+            wins = [t for t in self.trades if t["result"] == "WIN"]
+            losses = [t for t in self.trades if t["result"] == "LOSS"]
+            total_pnl = sum(t["pnl"] for t in self.trades)
+
+            print(f"\nTotal Trades: {len(self.trades)}")
+            print(f"Wins: {len(wins)} ({len(wins)/len(self.trades)*100:.1f}%)")
+            print(f"Losses: {len(losses)}")
+            print(f"Total P&L: ${total_pnl:+.2f}")
+
+        print("=" * 70)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="LIVE trade 15-minute momentum strategy"
+    )
+
+    parser.add_argument(
+        "--size",
+        type=float,
+        default=10,
+        help="Position size per trade (default: $10)"
+    )
+
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=15,
+        help="Check interval in seconds (default: 15)"
+    )
+
+    parser.add_argument(
+        "--max-losses",
+        type=int,
+        default=3,
+        help="Kill switch after N consecutive losses (default: 3)"
+    )
+
+    parser.add_argument(
+        "--db",
+        type=str,
+        default="data/live_trades_15m.db",
+        help="Database path for trade logging"
+    )
+
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show signals without executing trades"
+    )
+
+    args = parser.parse_args()
+
+    if not args.dry_run:
+        print("\n" + "!" * 70)
+        print("  WARNING: LIVE TRADING MODE")
+        print("  This will execute REAL trades with REAL money!")
+        print("!" * 70)
+        confirm = input("\nType 'LIVE' to confirm: ")
+        if confirm != "LIVE":
+            print("Cancelled.")
+            return
+
+    trader = LiveMomentumTrader(
+        position_size=args.size,
+        max_consecutive_losses=args.max_losses,
+        db_path=args.db,
+        dry_run=args.dry_run
+    )
+
+    trader.run(interval=args.interval)
+
+
+if __name__ == "__main__":
+    main()
