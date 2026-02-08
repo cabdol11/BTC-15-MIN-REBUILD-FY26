@@ -41,9 +41,13 @@ class LiveMomentumTrader:
     LIVE trader for validated 15-minute momentum strategy.
 
     ONLY trades 0.20%+ signals which showed 100% win rate in paper testing.
+
+    All positions held to settlement (no early exit).
+    Stop loss feature DISABLED (Feb 8, 2026) due to execution issues.
     """
 
     MOMENTUM_THRESHOLD = 0.0020  # 0.20% - validated threshold
+    STRONG_SIGNAL_THRESHOLD = 0.0025  # 0.25% - signals above this don't use stop loss
 
     def __init__(
         self,
@@ -67,6 +71,7 @@ class LiveMomentumTrader:
 
         # Current position
         self.current_position: Optional[Dict] = None
+        self.stop_attempted = False  # Flag to prevent repeated stop attempts
 
         # Session tracking
         self.session_start = datetime.now()
@@ -185,6 +190,134 @@ class LiveMomentumTrader:
         conn.commit()
         conn.close()
 
+    def _check_stop_loss(self, current_btc: float) -> bool:
+        """
+        Check if signal invalidation stop loss should trigger.
+
+        Returns True if we should exit the position.
+
+        Logic:
+        - Only applies to marginal signals (< 0.25%)
+        - Triggers when BTC crosses back through reference price
+        - YES position: stop if BTC < reference
+        - NO position: stop if BTC > reference
+
+        CRITICAL: Only attempts stop ONCE per position to prevent order cascade.
+        (Bug fix Feb 8, 2026: Repeated stop attempts caused $372 loss)
+        """
+        if not self.current_position:
+            return False
+
+        # CRITICAL: Only attempt stop ONCE per position
+        if self.stop_attempted:
+            return False
+
+        pos = self.current_position
+
+        # Only apply stop to marginal signals
+        signal_strength = abs(pos["price_vs_ref"])
+        if signal_strength >= self.STRONG_SIGNAL_THRESHOLD:
+            return False  # Strong signal - let it ride
+
+        ref_price = pos["reference_price"]
+
+        if pos["side"] == "yes":
+            # YES position wins if BTC > reference
+            # Stop if BTC drops BELOW reference (signal invalidated)
+            return current_btc < ref_price
+        else:
+            # NO position wins if BTC < reference
+            # Stop if BTC rises ABOVE reference (signal invalidated)
+            return current_btc > ref_price
+
+    def _execute_stop_loss(self, current_btc: float):
+        """
+        Execute stop loss by selling the position.
+
+        Sells at current market price (which should be ~$0.50 when at reference).
+
+        CRITICAL: Sets stop_attempted flag FIRST to prevent repeated attempts.
+        (Bug fix Feb 8, 2026: Repeated stop attempts caused $372 loss)
+        """
+        if not self.current_position:
+            return
+
+        # CRITICAL: Set flag BEFORE any order attempt to prevent cascade
+        self.stop_attempted = True
+
+        pos = self.current_position
+
+        print(f"\n  *** STOP LOSS TRIGGERED ***")
+        print(f"  Signal strength: {abs(pos['price_vs_ref'])*100:.2f}% (marginal)")
+        print(f"  BTC: ${current_btc:,.0f} crossed reference ${pos['reference_price']:,.0f}")
+
+        if self.dry_run:
+            print(f"  [DRY RUN] Would sell {pos['contracts']} {pos['side'].upper()}")
+            self.current_position = None
+            return
+
+        try:
+            # Sell the position - price should be around $0.50 at reference crossover
+            # Use a limit price slightly below current to ensure fill
+            sell_price = 0.45  # Conservative - willing to take $0.45 to exit
+
+            order = self.kalshi.place_order(
+                ticker=pos["ticker"],
+                side=pos["side"],
+                action="sell",
+                price=sell_price,
+                quantity=pos["contracts"]
+            )
+
+            if order and order.status == "executed":
+                fill_price = sell_price  # Assume fill at limit
+                proceeds = pos["contracts"] * fill_price
+                cost = pos["contracts"] * pos["entry_price"]
+                pnl = proceeds - cost
+
+                print(f"  STOP EXECUTED: Sold {pos['contracts']} @ ${fill_price:.2f}")
+                print(f"  Loss: ${pnl:.2f} (vs ${-cost:.2f} if held to full loss)")
+                print(f"  Saved: ${-cost - pnl:.2f}")
+
+                # Update balance
+                self.balance += proceeds
+
+                # Log to database
+                self._log_trade_settlement(pos["db_id"], current_btc, "STOP", pnl)
+
+                # Count as a loss for kill switch
+                self.consecutive_losses += 1
+
+                # Record trade
+                self.trades.append({
+                    "ticker": pos["ticker"],
+                    "strategy": pos["strategy"],
+                    "side": pos["side"],
+                    "contracts": pos["contracts"],
+                    "entry_price": pos["entry_price"],
+                    "result": "STOP",
+                    "pnl": pnl,
+                    "settlement_price": current_btc,
+                    "price_vs_ref": pos["price_vs_ref"]
+                })
+
+                print(f"  Balance: ${self.balance:.2f}")
+                if self.consecutive_losses > 0:
+                    print(f"  Consecutive losses: {self.consecutive_losses}/{self.max_consecutive_losses}")
+
+            else:
+                print(f"  STOP ORDER FAILED - status: {order.status if order else 'None'}")
+                print(f"  Will hold to settlement instead (stop will NOT retry)")
+                return  # Don't clear position - will settle normally
+
+        except Exception as e:
+            print(f"  STOP ORDER ERROR: {e}")
+            print(f"  Will hold to settlement instead (stop will NOT retry)")
+            return
+
+        # Clear position
+        self.current_position = None
+
     def run(self, interval: int = 15):
         """Main live trading loop"""
         self._print_header()
@@ -218,6 +351,7 @@ class LiveMomentumTrader:
         print("STRATEGY (validated 13/13 wins in paper trading):")
         print(f"  Buy YES when price >0.20% above ref")
         print(f"  Buy NO when price >0.20% below ref")
+        print(f"  Hold all positions to settlement")
         print()
         if not self.dry_run:
             print("*** WARNING: EXECUTING REAL TRADES ***")
@@ -229,19 +363,28 @@ class LiveMomentumTrader:
         """Execute one trading cycle"""
         now = datetime.now()
 
-        # Check for settlement of open position first
-        if self.current_position:
-            now_utc = datetime.now(timezone.utc)
-            if now_utc >= self.current_position["close_time"]:
-                self._settle_position()
-                return
-
-        # Get market context
+        # Get market context first (needed for both stop loss and new entries)
         ctx = self.market_data.get_full_context()
 
         if not ctx.btc_price:
             print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
             return
+
+        btc_price = ctx.btc_prices.median_price or ctx.btc_price
+
+        # Check for settlement on open position
+        if self.current_position:
+            # Stop loss DISABLED (Feb 8, 2026) - execution issues caused $372 loss
+            # Original strategy holds all positions to settlement
+            # if self._check_stop_loss(btc_price):
+            #     self._execute_stop_loss(btc_price)
+            #     return
+
+            # Check for settlement
+            now_utc = datetime.now(timezone.utc)
+            if now_utc >= self.current_position["close_time"]:
+                self._settle_position()
+                return
 
         # Get active Kalshi market
         market = self.market_client.get_active_market()
@@ -254,8 +397,7 @@ class LiveMomentumTrader:
         now_utc = datetime.now(timezone.utc)
         minutes_left = int((market.close_time - now_utc).total_seconds() / 60)
 
-        # Calculate price vs reference
-        btc_price = ctx.btc_prices.median_price or ctx.btc_price
+        # Calculate price vs reference (btc_price already set above)
         price_vs_ref = (btc_price - market.reference_price) / market.reference_price
 
         # Display status
@@ -360,6 +502,9 @@ class LiveMomentumTrader:
             fill_price = entry_price
 
             self.balance -= cost
+
+            # Reset stop flag for new position
+            self.stop_attempted = False
 
             self.current_position = {
                 "ticker": market.ticker,
@@ -522,9 +667,15 @@ def main():
         help="Show signals without executing trades"
     )
 
+    parser.add_argument(
+        "--no-confirm",
+        action="store_true",
+        help="Skip confirmation prompt (for automated restarts)"
+    )
+
     args = parser.parse_args()
 
-    if not args.dry_run:
+    if not args.dry_run and not args.no_confirm:
         print("\n" + "!" * 70)
         print("  WARNING: LIVE TRADING MODE")
         print("  This will execute REAL trades with REAL money!")

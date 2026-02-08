@@ -44,21 +44,22 @@ Kalshi cryptocurrency trading system targeting:
 ## Current Phase: LIVE TRADING (KXBTC15M 15-Minute Momentum)
 
 ### Status: LIVE with Real Money
-**As of Feb 7, 2026**: Live trading active with validated momentum strategy.
+**As of Feb 8, 2026**: Live trading active with validated momentum strategy.
 
 | Metric | Value |
 |--------|-------|
-| Live Record | 3W / 0L (100%) |
-| Total P&L | +$10.31 |
-| Account Balance | $611.83 |
+| Live Record | 33W / 2L / 1 Stop (94.3%) |
+| Total P&L | +$81.08 |
+| Account Balance | $313.91 |
 | Position Size | $50 per trade |
 | Kill Switch | 3 consecutive losses |
+| Stop Loss | DISABLED |
 
-**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference.
+**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement.
 
 **Run live trader**:
 ```bash
-python scripts/live_trade_15m.py --size 50
+python scripts/live_trade_15m.py --size 50 --no-confirm
 ```
 
 **Check live trade history**:
@@ -485,6 +486,61 @@ Both are needed because Kalshi API is intermittent (returns "No active events" ~
 - The $0.95 cap correctly filters out low-edge opportunities
 - Don't chase late signals even with strong momentum - the edge has already been consumed
 
+### From Stop Loss Experiment (Feb 8, 2026)
+
+#### The Stop Loss Bug That Cost $372
+Attempted to add a "signal invalidation" stop loss for marginal signals (<0.25%):
+- Exit when BTC crosses back through reference price
+- Sell at $0.45 to cut losses from ~$50 to ~$5
+
+**What went wrong:**
+1. Kalshi orders often return `status: "resting"` instead of `"executed"`
+2. When stop order failed, code said "Will hold to settlement instead" but **didn't set a flag**
+3. Next polling cycle (4 seconds later), stop triggered AGAIN
+4. Another order placed, also "resting"
+5. Repeated ~15 times until settlement
+6. Result: **855 contracts** instead of 57, **$372 loss**
+
+**The fix:**
+```python
+self.stop_attempted = False  # Flag in __init__
+
+def _check_stop_loss(self, btc):
+    if self.stop_attempted:
+        return False  # CRITICAL: Only try once
+    # ... rest of check
+
+def _execute_stop_loss(self, btc):
+    self.stop_attempted = True  # Set BEFORE placing order
+    # ... rest of execution
+```
+
+#### Why Stop Loss Was Disabled
+1. **Execution unreliable**: Kalshi 15-min markets are illiquid, orders often don't fill immediately
+2. **Hold-to-settlement works**: 94.3% win rate without stops
+3. **Risk/reward**: The occasional loss (~$50) is acceptable given high win rate
+4. **Complexity**: More code = more bugs = more risk
+
+#### Unicode Crash on Windows
+The `→` character in `[STOP TRIED→HOLD]` caused:
+```
+UnicodeEncodeError: 'charmap' codec can't encode character '\u2192'
+```
+Windows console uses cp1252 encoding which doesn't support Unicode arrows. **Use ASCII only in console output**.
+
+#### Multiple Trader Instances
+Before starting a new trader, ALWAYS verify no other instance is running:
+```bash
+wmic process where "name='python.exe'" get processid,commandline | grep live_trade_15m
+```
+Two traders running = double positions = unintended exposure.
+
+#### The --no-confirm Flag
+Added `--no-confirm` flag to skip the "Type LIVE to confirm" prompt for automated restarts:
+```bash
+python scripts/live_trade_15m.py --size 50 --no-confirm
+```
+
 ---
 
 ## Risk Management Rules (For Future Trading)
@@ -551,4 +607,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 7, 2026 - LIVE TRADING ACTIVE: 3W/0L, +$10.31, Balance $611.83*
+*Last updated: Feb 8, 2026 - LIVE TRADING ACTIVE: 33W/2L/1Stop (94.3%), +$81.08, Balance $313.91*

@@ -9,12 +9,22 @@ Optimized for crypto markets using series/event/market hierarchy:
 import time
 import hmac
 import hashlib
+import base64
 import requests
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
 import sys
 import os
+
+# RSA signing for Kalshi API
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.backends import default_backend
+    HAS_CRYPTO = True
+except ImportError:
+    HAS_CRYPTO = False
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 from config.settings import KALSHI_API_KEY, KALSHI_API_SECRET, KALSHI_BASE_URL, KALSHI_DEMO_URL
@@ -138,14 +148,37 @@ class KalshiClient:
         self.session = requests.Session()
 
     def _get_auth_headers(self, method: str, path: str, body: str = "") -> Dict[str, str]:
-        """Generate authentication headers for Kalshi API v2"""
+        """Generate authentication headers for Kalshi API v2 using RSA-PSS signing"""
         timestamp = str(int(time.time() * 1000))
-        msg = f"{timestamp}{method}{path}{body}"
-        signature = hmac.new(
-            self.api_secret.encode(),
-            msg.encode(),
-            hashlib.sha256
-        ).hexdigest()
+        # Note: path should include /trade-api/v2 prefix, body is NOT included in signature
+        msg = f"{timestamp}{method}{path}"
+
+        if HAS_CRYPTO and self.api_secret:
+            # Use RSA-PSS signing (Kalshi's required method)
+            try:
+                # Load the private key
+                pem_key = f"-----BEGIN RSA PRIVATE KEY-----\n{self.api_secret}\n-----END RSA PRIVATE KEY-----"
+                private_key = serialization.load_pem_private_key(
+                    pem_key.encode(),
+                    password=None,
+                    backend=default_backend()
+                )
+
+                # Sign with RSA-PSS, SHA256, MGF1, salt_length=digest_size
+                signature_bytes = private_key.sign(
+                    msg.encode(),
+                    padding.PSS(
+                        mgf=padding.MGF1(hashes.SHA256()),
+                        salt_length=hashes.SHA256().digest_size
+                    ),
+                    hashes.SHA256()
+                )
+                signature = base64.b64encode(signature_bytes).decode()
+            except Exception as e:
+                print(f"RSA signing error: {e}")
+                raise
+        else:
+            raise RuntimeError("cryptography package required for Kalshi API authentication")
 
         return {
             "KALSHI-ACCESS-KEY": self.api_key,
@@ -175,8 +208,9 @@ class KalshiClient:
         """Make authenticated request to trading API"""
         import json
         url = f"{self.trading_url}{endpoint}"
-        body = json.dumps(data) if data else ""
-        headers = self._get_auth_headers(method, endpoint, body)
+        # Full path for signature (includes /trade-api/v2 prefix)
+        full_path = f"/trade-api/v2{endpoint}"
+        headers = self._get_auth_headers(method, full_path)
 
         if method == "GET":
             response = self.session.get(url, headers=headers, params=params)
