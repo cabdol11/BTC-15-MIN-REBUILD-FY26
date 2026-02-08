@@ -541,6 +541,31 @@ Added `--no-confirm` flag to skip the "Type LIVE to confirm" prompt for automate
 python scripts/live_trade_15m.py --size 50 --no-confirm
 ```
 
+#### Fast Polling Is Critical (2-Second Interval)
+**Why fast polling matters:**
+1. **Early signals = affordable entries**: When momentum triggers at 7+ min before settlement, entry prices are $0.88-0.91. At 2-3 min, they're $0.97 (no edge).
+2. **Market makers price in signals quickly**: A strong momentum signal gets priced in within seconds. Slow polling (15s) means you see the signal AFTER it's priced in.
+3. **Order fills need quick reaction**: If an order doesn't fill immediately, you need to know fast to adjust or cancel.
+
+**Implementation:**
+- Changed default polling from 15s to 2s
+- Switched from multi-exchange price feed (5 API calls) to Coinbase-only (1 API call)
+- Added `get_fast_btc()` method for single-source price
+- 429 rate limit errors from Kalshi are ~3% of cycles and don't break anything
+
+**Trade-off:**
+- Occasional 429 errors (acceptable - trader recovers immediately)
+- Single price source (Coinbase is reliable and high-volume)
+- More CPU usage (minimal impact)
+
+```bash
+# Default is now 2 seconds
+python scripts/live_trade_15m.py --size 50 --no-confirm
+
+# Can override if needed
+python scripts/live_trade_15m.py --size 50 --interval 5
+```
+
 ---
 
 ## Risk Management Rules (For Future Trading)
