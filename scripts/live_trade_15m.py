@@ -24,7 +24,7 @@ Usage:
 import argparse
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, List
 import sys
 import os
@@ -359,6 +359,84 @@ class LiveMomentumTrader:
         print("=" * 70)
         print("\nPress Ctrl+C to stop\n")
 
+    def _parse_close_time_from_ticker(self, ticker: str) -> datetime:
+        """Parse close time from KXBTC15M ticker. E.g., KXBTC15M-26FEB081600-00 -> 16:00 on Feb 8, 2026"""
+        try:
+            # Format: KXBTC15M-YYMMMDDTTMM-SS
+            # E.g., KXBTC15M-26FEB081600-00
+            parts = ticker.split('-')
+            if len(parts) >= 2:
+                date_time_part = parts[1]  # 26FEB081600
+                year = 2000 + int(date_time_part[0:2])  # 26 -> 2026
+                month_str = date_time_part[2:5]  # FEB
+                day = int(date_time_part[5:7])  # 08
+                hour = int(date_time_part[7:9])  # 16
+                minute = int(date_time_part[9:11])  # 00
+
+                months = {'JAN': 1, 'FEB': 2, 'MAR': 3, 'APR': 4, 'MAY': 5, 'JUN': 6,
+                          'JUL': 7, 'AUG': 8, 'SEP': 9, 'OCT': 10, 'NOV': 11, 'DEC': 12}
+                month = months.get(month_str.upper(), 1)
+
+                return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+        except:
+            pass
+        # Fallback: 1 hour from now (safe default)
+        return datetime.now(timezone.utc) + timedelta(hours=1)
+
+    def _sync_position(self, market_ticker: str = None):
+        """Sync internal position state with Kalshi's actual positions"""
+        if self.dry_run:
+            return
+
+        try:
+            positions = self.kalshi.get_positions()
+            for p in positions:
+                ticker = p.get('ticker', '')
+                pos_count = p.get('position', 0)
+
+                # Skip if not a KXBTC15M position or no contracts
+                if not ticker.startswith('KXBTC15M') or pos_count == 0:
+                    continue
+
+                # Skip if we already know about this position
+                if self.current_position and self.current_position.get('ticker') == ticker:
+                    continue
+
+                # Found a position we don't know about!
+                side = 'yes' if pos_count > 0 else 'no'
+                contracts = abs(pos_count)
+                exposure = p.get('market_exposure', 0) / 100
+                entry_price = exposure / contracts if contracts > 0 else 0
+
+                # Parse close time from ticker (don't rely on active market matching)
+                close_time = self._parse_close_time_from_ticker(ticker)
+
+                # Skip if market already settled (close time in the past)
+                if close_time <= datetime.now(timezone.utc):
+                    continue
+
+                # Get reference price from active market if available
+                market = self.market_client.get_active_market()
+                ref_price = market.reference_price if market and market.ticker == ticker else 0
+
+                print(f"\n  *** SYNCED POSITION FROM KALSHI ***")
+                print(f"  Found: {contracts} {side.upper()} on {ticker}")
+
+                self.current_position = {
+                    "ticker": ticker,
+                    "side": side,
+                    "contracts": contracts,
+                    "entry_price": entry_price,
+                    "entry_time": datetime.now(timezone.utc),
+                    "close_time": close_time,
+                    "strategy": f"momentum_{side}",
+                    "reference_price": ref_price,
+                }
+                return
+        except Exception as e:
+            # Don't crash on sync errors
+            pass
+
     def _trading_cycle(self):
         """Execute one trading cycle"""
         now = datetime.now()
@@ -369,6 +447,10 @@ class LiveMomentumTrader:
         if not btc_price:
             print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
             return
+
+        # Sync with Kalshi's actual positions (catches race conditions)
+        if not self.current_position:
+            self._sync_position()
 
         # Check for settlement on open position
         if self.current_position:
@@ -571,8 +653,9 @@ class LiveMomentumTrader:
 
         result = "WIN" if won else "LOSS"
 
-        # Log to database
-        self._log_trade_settlement(pos["db_id"], settlement_price, result, pnl)
+        # Log to database (skip if synced position without db_id)
+        if pos.get("db_id"):
+            self._log_trade_settlement(pos["db_id"], settlement_price, result, pnl)
 
         # Record trade
         self.trades.append({
@@ -584,7 +667,7 @@ class LiveMomentumTrader:
             "result": result,
             "pnl": pnl,
             "settlement_price": settlement_price,
-            "price_vs_ref": pos["price_vs_ref"]
+            "price_vs_ref": pos.get("price_vs_ref", 0)
         })
 
         # Print result
