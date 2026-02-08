@@ -142,6 +142,10 @@ class EnhancedMarketData:
         except:
             return None
 
+    def get_fast_btc(self) -> Optional[float]:
+        """Get BTC price from Coinbase only - for fast polling"""
+        return self._get_coinbase_btc()
+
     def _get_kraken_btc(self) -> Optional[float]:
         try:
             r = self.session.get(

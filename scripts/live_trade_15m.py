@@ -363,14 +363,12 @@ class LiveMomentumTrader:
         """Execute one trading cycle"""
         now = datetime.now()
 
-        # Get market context first (needed for both stop loss and new entries)
-        ctx = self.market_data.get_full_context()
+        # Get BTC price from Coinbase only (fast - allows 2s polling)
+        btc_price = self.market_data.get_fast_btc()
 
-        if not ctx.btc_price:
+        if not btc_price:
             print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
             return
-
-        btc_price = ctx.btc_prices.median_price or ctx.btc_price
 
         # Check for settlement on open position
         if self.current_position:
@@ -643,8 +641,8 @@ def main():
     parser.add_argument(
         "--interval",
         type=int,
-        default=15,
-        help="Check interval in seconds (default: 15)"
+        default=2,
+        help="Check interval in seconds (default: 2)"
     )
 
     parser.add_argument(
