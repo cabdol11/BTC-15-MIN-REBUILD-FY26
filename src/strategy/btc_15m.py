@@ -717,26 +717,15 @@ class BTC15MClient:
     def get_active_market(self) -> Optional[BTC15MMarket]:
         """Get the currently active 15-minute BTC market"""
         try:
-            # Get open events
-            response = self.session.get(
-                f"{self.base_url}/events",
-                params={
-                    "series_ticker": self.SERIES_TICKER,
-                    "status": "open",
-                    "limit": 5
-                }
-            )
-            response.raise_for_status()
-            events = response.json().get("events", [])
-
-            if not events:
-                return None
-
-            # Get markets for the first event
-            event_ticker = events[0]["event_ticker"]
+            # Query markets directly by series_ticker - more reliable than events API
+            # Note: status filter not supported on this endpoint, filter locally
+            # Need high limit because API returns markets sorted by ticker (future first)
             response = self.session.get(
                 f"{self.base_url}/markets",
-                params={"event_ticker": event_ticker, "limit": 5}
+                params={
+                    "series_ticker": self.SERIES_TICKER,
+                    "limit": 100
+                }
             )
             response.raise_for_status()
             markets = response.json().get("markets", [])
@@ -744,17 +733,20 @@ class BTC15MClient:
             if not markets:
                 return None
 
-            # Find active market with valid reference price
+            # Find active market with valid reference price (floor_strike)
+            # Reference price is populated ~6 minutes after market opens
+            valid_markets = []
             for m in markets:
-                if m.get("status") == "active" and m.get("floor_strike", 0) > 0:
-                    return parse_btc15m_market(m)
+                if m.get("status") == "active" and m.get("floor_strike") and m.get("floor_strike") > 0:
+                    valid_markets.append(m)
 
-            # Fallback to first market with valid reference price
-            for m in markets:
-                if m.get("floor_strike", 0) > 0:
-                    return parse_btc15m_market(m)
+            if not valid_markets:
+                return None
 
-            return None
+            # Sort by close_time to get the nearest market
+            valid_markets.sort(key=lambda x: x.get("close_time", ""))
+
+            return parse_btc15m_market(valid_markets[0])
 
         except Exception as e:
             print(f"Error fetching BTC 15M market: {e}")
