@@ -709,10 +709,14 @@ class BTC15MClient:
 
     SERIES_TICKER = "KXBTC15M"
 
-    def __init__(self):
-        import requests
-        self.session = requests.Session()
-        self.base_url = "https://api.elections.kalshi.com/trade-api/v2"
+    def __init__(self, kalshi_client=None):
+        # Use provided KalshiClient for authenticated requests
+        self.kalshi_client = kalshi_client
+        # Fallback for unauthenticated access (may fail)
+        if kalshi_client is None:
+            import requests
+            self.session = requests.Session()
+            self.base_url = "https://api.elections.kalshi.com/trade-api/v2"
 
     def get_active_market(self) -> Optional[BTC15MMarket]:
         """Get the currently active 15-minute BTC market"""
@@ -720,15 +724,27 @@ class BTC15MClient:
             # Query markets directly by series_ticker - more reliable than events API
             # Note: status filter not supported on this endpoint, filter locally
             # Need high limit because API returns markets sorted by ticker (future first)
-            response = self.session.get(
-                f"{self.base_url}/markets",
-                params={
-                    "series_ticker": self.SERIES_TICKER,
-                    "limit": 100
-                }
-            )
-            response.raise_for_status()
-            markets = response.json().get("markets", [])
+            if self.kalshi_client:
+                # Use authenticated request via KalshiClient
+                result = self.kalshi_client._make_auth_request(
+                    "GET",
+                    "/markets",
+                    params={
+                        "series_ticker": self.SERIES_TICKER,
+                        "limit": 200
+                    }
+                )
+                markets = result.get("markets", [])
+            else:
+                response = self.session.get(
+                    f"{self.base_url}/markets",
+                    params={
+                        "series_ticker": self.SERIES_TICKER,
+                        "limit": 200
+                    }
+                )
+                response.raise_for_status()
+                markets = response.json().get("markets", [])
 
             if not markets:
                 return None

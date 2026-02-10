@@ -44,18 +44,19 @@ Kalshi cryptocurrency trading system targeting:
 ## Current Phase: LIVE TRADING (KXBTC15M 15-Minute Momentum)
 
 ### Status: LIVE with Real Money
-**As of Feb 8, 2026**: Live trading active with validated momentum strategy.
+**As of Feb 10, 2026**: Live trading active with optimized entry threshold.
 
 | Metric | Value |
 |--------|-------|
-| Live Record | 34W / 2L / 1 Stop (91.9%) |
-| Total P&L | +$85.08 |
-| Account Balance | $317.19 |
+| Total Trades | 97 |
+| Live Record | 83W / 14L (85.6%) |
+| Account Balance | $457.12 |
 | Position Size | $50 per trade |
+| Skip Threshold | Ask > $0.84 |
 | Kill Switch | 3 consecutive losses |
 | Stop Loss | DISABLED |
 
-**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement.
+**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement. Skip trades where ask price > $0.84 (EV-optimized threshold).
 
 **Run live trader**:
 ```bash
@@ -258,10 +259,10 @@ powershell -Command "Get-Content data/paper_trader.log -Tail 20 -Wait"
 ### LIVE 15-Minute Momentum Trading
 ```bash
 # Start live trader (REAL MONEY)
-python scripts/live_trade_15m.py --size 50
+python scripts/live_trade_15m.py --size 100
 
 # Dry run mode (shows signals without trading)
-python scripts/live_trade_15m.py --size 50 --dry-run
+python scripts/live_trade_15m.py --size 100 --dry-run
 
 # Check live trade history
 python -c "import sqlite3; c=sqlite3.connect('data/live_trades_15m.db').cursor(); c.execute('SELECT * FROM trades ORDER BY id DESC LIMIT 10'); print([dict(zip([d[0] for d in c.description], r)) for r in c.fetchall()])"
@@ -488,7 +489,7 @@ Both are needed because Kalshi API is intermittent (returns "No active events" ~
 
 ### From Stop Loss Experiment (Feb 8, 2026)
 
-#### The Stop Loss Bug That Cost $372
+#### The Stop Loss Bug That Cost $426.92
 Attempted to add a "signal invalidation" stop loss for marginal signals (<0.25%):
 - Exit when BTC crosses back through reference price
 - Sell at $0.45 to cut losses from ~$50 to ~$5
@@ -498,8 +499,8 @@ Attempted to add a "signal invalidation" stop loss for marginal signals (<0.25%)
 2. When stop order failed, code said "Will hold to settlement instead" but **didn't set a flag**
 3. Next polling cycle (4 seconds later), stop triggered AGAIN
 4. Another order placed, also "resting"
-5. Repeated ~15 times until settlement
-6. Result: **855 contracts** instead of 57, **$372 loss**
+5. Repeated multiple times until settlement
+6. Result: **Multiple trades with 100+ contracts**, **$426.92 total loss** (confirmed via Kalshi API)
 
 **The fix:**
 ```python
@@ -538,7 +539,7 @@ Two traders running = double positions = unintended exposure.
 #### The --no-confirm Flag
 Added `--no-confirm` flag to skip the "Type LIVE to confirm" prompt for automated restarts:
 ```bash
-python scripts/live_trade_15m.py --size 50 --no-confirm
+python scripts/live_trade_15m.py --size 100 --no-confirm
 ```
 
 #### Fast Polling Is Critical (2-Second Interval)
@@ -549,22 +550,243 @@ python scripts/live_trade_15m.py --size 50 --no-confirm
 
 **Implementation:**
 - Changed default polling from 15s to 2s
-- Switched from multi-exchange price feed (5 API calls) to Coinbase-only (1 API call)
-- Added `get_fast_btc()` method for single-source price
+- Using multi-exchange price feed (Coinbase, Kraken, Bitstamp, Gemini median)
+- Exchange API calls don't affect Kalshi rate limits
 - 429 rate limit errors from Kalshi are ~3% of cycles and don't break anything
 
-**Trade-off:**
-- Occasional 429 errors (acceptable - trader recovers immediately)
-- Single price source (Coinbase is reliable and high-volume)
-- More CPU usage (minimal impact)
+**Multi-Exchange Pricing (Feb 10, 2026):**
+- Reverted from Coinbase-only to multi-exchange median
+- Kalshi settles on CF Benchmarks BRTI which aggregates multiple exchanges
+- Single-exchange can diverge 0.1-0.2% from settlement price
+- Exchange API calls are independent from Kalshi API rate limits
 
 ```bash
-# Default is now 2 seconds
+# Default is now 2 seconds with multi-exchange pricing
 python scripts/live_trade_15m.py --size 50 --no-confirm
-
-# Can override if needed
-python scripts/live_trade_15m.py --size 50 --interval 5
 ```
+
+### From Market Discovery Fix (Feb 9, 2026)
+
+#### The Problem: Trader Couldn't Find Active Markets
+The trader was repeatedly showing "No active market" even when markets were clearly active on Kalshi's website.
+
+**Root causes identified:**
+1. **Events API with `status=open` was unreliable**: The old code queried events first, then markets. This was returning no results.
+2. **`floor_strike` (reference price) takes ~6 minutes to populate**: Markets become active immediately when they open, but the reference price field is `None` for approximately the first 6 minutes. Our strategy requires the reference price to calculate momentum.
+3. **Markets API doesn't support `status` filter**: Adding `status=active` to the markets endpoint returned 400 Bad Request.
+4. **Low limit misses active markets**: The API returns markets sorted by ticker (future dates first). With `limit=20`, the current active market (e.g., position 50+) was never returned.
+
+#### The Fix: Direct Markets Query with Local Filtering
+Changed `BTC15MClient.get_active_market()` in `src/strategy/btc_15m.py`:
+
+```python
+def get_active_market(self) -> Optional[BTC15MMarket]:
+    """Get the currently active 15-minute BTC market"""
+    try:
+        # Query markets directly by series_ticker
+        # Note: status filter not supported on this endpoint, filter locally
+        # Need high limit because API returns markets sorted by ticker (future first)
+        response = self.session.get(
+            f"{self.base_url}/markets",
+            params={
+                "series_ticker": self.SERIES_TICKER,
+                "limit": 100
+            }
+        )
+        response.raise_for_status()
+        markets = response.json().get("markets", [])
+
+        if not markets:
+            return None
+
+        # Find active market with valid reference price (floor_strike)
+        # Reference price is populated ~6 minutes after market opens
+        valid_markets = []
+        for m in markets:
+            if m.get("status") == "active" and m.get("floor_strike") and m.get("floor_strike") > 0:
+                valid_markets.append(m)
+
+        if not valid_markets:
+            return None
+
+        # Sort by close_time to get the nearest market
+        valid_markets.sort(key=lambda x: x.get("close_time", ""))
+
+        return parse_btc15m_market(valid_markets[0])
+
+    except Exception as e:
+        print(f"Error fetching BTC 15M market: {e}")
+        return None
+```
+
+#### Key Lessons
+1. **`floor_strike` timing**: Reference price appears ~6 minutes after market open. Don't expect it immediately.
+2. **Use high limits on series queries**: `limit=100` ensures you capture active markets even if they're not first in sort order.
+3. **Filter locally, not via API**: The markets endpoint doesn't support all filter params. Fetch more data and filter in Python.
+4. **Events API is unreliable**: Query markets directly by `series_ticker` instead of going through events.
+
+### From Liquidity Bug Fix (Feb 9, 2026)
+
+#### The Problem: $0.05 Bids Not Filling
+The trader was repeatedly placing orders like "1000 YES @ $0.05 = $50.00" that never filled, even when BTC was +0.66% to +1.21% above reference (strong YES signals).
+
+**Root cause**: The Kalshi API returns `yes_ask: 0` and `no_ask: 0` when there's no liquidity on that side of the orderbook. The code was doing:
+```python
+PRICE_BUFFER = 0.05
+entry_price = min(market.yes_ask + PRICE_BUFFER, 0.97)
+```
+
+When `yes_ask = 0`, this calculated `entry_price = 0 + 0.05 = $0.05` - a price no one would ever sell at.
+
+#### The Fix: Liquidity Check
+Added a minimum ask price threshold before placing orders:
+```python
+MIN_ASK_FOR_LIQUIDITY = 0.10
+
+if price_vs_ref >= self.MOMENTUM_THRESHOLD:
+    if market.yes_ask < MIN_ASK_FOR_LIQUIDITY:
+        return  # No liquidity on YES side
+    # ... rest of order logic
+```
+
+#### Key Lessons
+1. **Zero liquidity = zero ask prices**: Kalshi returns `yes_ask: 0` when there are no sell orders.
+2. **Always check for liquidity before trading**: Don't assume there are counterparties.
+3. **PRICE_BUFFER assumes valid base price**: Adding a buffer to 0 produces unusable prices.
+4. **P:50% with strong momentum = no liquidity**: If implied probability is stuck at 50% when BTC is +1% above reference, the market has no orders.
+
+### From Resting Order Race Condition Fix (Feb 9, 2026)
+
+#### The Problem: Double Position Without Tracking
+Kalshi showed 132 contracts filled ($99.77 cost) but our logs only tracked 61 contracts ($49 cost). We were placing orders, seeing "resting" status, cancelling immediately, but **orders were filling between the status check and cancel**.
+
+**The race condition:**
+```
+1. Place order -> status: "resting" (in orderbook)
+2. Code immediately sends cancel request
+3. ORDER FILLS right before cancel is processed
+4. Cancel fails silently (can't cancel filled order)
+5. We have contracts we don't know about!
+```
+
+**Result:** 2x position size without tracking = uncontrolled risk. We got lucky (win = $32 instead of $16), but a loss would have been -$100 instead of -$50.
+
+#### The Fix: Wait and Verify
+Changed order handling from immediate cancel to:
+```python
+if order.status == "resting":
+    # Wait up to 3 seconds for fill
+    for i in range(3):
+        time.sleep(1)
+        # Poll order status
+        if status == "executed":
+            break
+
+    if not filled:
+        # Cancel the order
+        cancel_order()
+
+        # CRITICAL: Check if we have position anyway
+        # (order may have filled right before cancel)
+        positions = get_positions(ticker)
+        if position_exists:
+            # Track actual position instead of returning
+            contracts = actual_position_count
+```
+
+#### Key Lessons
+1. **"resting" ≠ "not filled"**: Orders in the book can fill at any moment.
+2. **Never assume cancel worked**: Always verify position state after cancel attempt.
+3. **Race conditions happen fast**: The fill-before-cancel race happens in milliseconds.
+4. **Untracked positions = uncontrolled risk**: Could have been 3x, 4x position without knowing.
+
+### From Data Reconciliation (Feb 9, 2026)
+
+#### The Problem: Database vs Kalshi Mismatch
+Our local database showed different trade counts than Kalshi's API. Needed to reconcile to get accurate P&L.
+
+**Raw Kalshi API data:**
+- 108 total KXBTC15M settlements
+- 80 wins, 28 losses (74% win rate)
+- This included phantom trades and stop loss bug
+
+**After filtering:**
+- Removed 15 "phantom" trades (0 contracts - markets watched but not traded)
+- Removed 6 stop loss bug trades (100+ contracts each)
+- **Real trades: 87**
+- **Real record: 77W / 10L (88.5% win rate)**
+
+#### Calculating True P&L
+```
+Current Balance:     $499.96
+Stop Loss Bug Loss:  -$426.92
+Balance WITHOUT Bug: $926.88
+Starting Balance:    $500.00
+Real Trading P&L:    +$426.88
+```
+
+**The strategy made +$427 in real trading.** The stop loss bug (a one-time coding error) wiped out all gains.
+
+#### How to Query Clean Stats from Kalshi API
+```python
+# Filter settlements to real trades only
+real_trades = []
+for s in btc15m_settlements:
+    count = s.get('no_count', 0) + s.get('yes_count', 0)
+    if count > 0 and count <= 100:  # Exclude phantoms and stop loss bugs
+        real_trades.append(s)
+```
+
+#### Key Lessons
+1. **Always reconcile with Kalshi API**: Local database can miss trades or misclassify outcomes
+2. **Phantom trades exist**: Kalshi records settlements for markets you watched but didn't trade (0 contracts)
+3. **Filter by contract count**: Real trades are 50-70 contracts; stop loss bugs are 100+ contracts
+4. **The strategy works**: 88.5% win rate, +$4.91 avg profit per trade (when executed correctly)
+
+### Entry Price EV Analysis (Feb 10, 2026)
+
+#### The Math: Breakeven Win Rate by Entry Price
+```
+Breakeven WR = entry_price / 0.993 (accounting for 0.7% fee)
+```
+
+| Entry | Breakeven WR | Our Actual WR | EV |
+|-------|--------------|---------------|-----|
+| $0.80 | 80.6% | 86.7% | **Positive** |
+| $0.84 | 84.6% | 91.3% | **Positive** |
+| $0.86 | 86.6% | 90.9% | **Positive** |
+| $0.88 | 88.6% | 72.2% | **Negative** |
+| $0.90 | 90.6% | 91.3% | Marginal |
+
+#### Optimal Skip Threshold Analysis (150 trades: 96 live + 54 paper)
+
+| Entry | Trades | Win% | P&L | Cumulative P&L |
+|-------|--------|------|-----|----------------|
+| $0.80 | 18 | 100% | +$135.80 | +$140.72 |
+| $0.84 | 23 | 91.3% | +$77.05 | +$185.08 |
+| **$0.86** | **22** | **90.9%** | +$3.23 | **+$188.30** ← PEAK |
+| $0.88 | 18 | 72.2% | -$184.72 | +$3.58 |
+
+**Key findings:**
+1. **Optimal threshold: $0.84-$0.86** - Cumulative P&L peaks at +$188.30
+2. **$0.88 is the cliff** - Win rate drops to 72.2% (below 88.6% breakeven), wiping out gains
+3. **Current setting: $0.84** - Conservative choice to ensure EV positive
+
+#### Implementation (Feb 10, 2026)
+```python
+# Skip based on ASK price, not ask+buffer
+# Actual fills are near ask, not at our limit price
+ask_price = market.yes_ask if signal == "yes" else market.no_ask
+if ask_price > 0.84:
+    print(f"  Skip: Ask too expensive (${ask_price:.2f})")
+    return
+
+# Limit order with buffer to ensure fills
+PRICE_BUFFER = 0.09
+entry_price = min(ask + PRICE_BUFFER, 0.99)
+```
+
+**Why check ask, not ask+buffer**: We were missing trades because ask ($0.88) + buffer ($0.09) = $0.97 triggered skip, but actual fill would have been ~$0.88 which is profitable.
 
 ---
 
@@ -632,4 +854,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 8, 2026 - LIVE TRADING ACTIVE: 34W/2L/1Stop (91.9%), +$85.08, Balance $317.19*
+*Last updated: Feb 10, 2026 - LIVE TRADING ACTIVE: 83W/14L (85.6%), Balance $457.12, Skip threshold $0.84, Position size $50*

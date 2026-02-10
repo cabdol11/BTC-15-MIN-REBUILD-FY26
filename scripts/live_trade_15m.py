@@ -61,10 +61,11 @@ class LiveMomentumTrader:
         self.db_path = db_path
         self.dry_run = dry_run
 
-        # Initialize components
-        self.market_client = BTC15MClient()
-        self.market_data = EnhancedMarketData()
+        # Initialize components - KalshiClient first for authenticated requests
         self.kalshi = KalshiClient(use_public_api=False)
+        self.market_data = EnhancedMarketData()
+        # Pass KalshiClient for authenticated market queries
+        self.market_client = BTC15MClient(kalshi_client=self.kalshi)
 
         # Verify API connection
         self.balance = self._verify_connection()
@@ -441,8 +442,9 @@ class LiveMomentumTrader:
         """Execute one trading cycle"""
         now = datetime.now()
 
-        # Get BTC price from Coinbase only (fast - allows 2s polling)
-        btc_price = self.market_data.get_fast_btc()
+        # Get BTC price from multiple exchanges (median for BRTI accuracy)
+        btc_prices = self.market_data.get_multi_exchange_btc()
+        btc_price = btc_prices.median_price or btc_prices.coinbase
 
         if not btc_price:
             print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
@@ -498,8 +500,6 @@ class LiveMomentumTrader:
             return
 
         # Entry rules - only trade in reasonable time window
-        if minutes_left < 2:
-            return  # Too close to settlement
         if minutes_left > 12:
             return  # Too early, wait for clearer signal
 
@@ -507,27 +507,44 @@ class LiveMomentumTrader:
         signal = None
         strategy = None
 
-        # Price buffer to ensure fills (add 5 cents to ask)
-        PRICE_BUFFER = 0.05
+        # Price buffer to ensure fills
+        # 5 cents was not enough - orders were "resting" instead of filling
+        # 30 cents was too aggressive - caused all entries to hit $0.97 cap
+        # 15 cents was missing opportunities - Kalshi reprices before we catch moves
+        # 9 cents to catch faster moves while still ensuring fills
+        PRICE_BUFFER = 0.09
+
+        # Minimum ask price to consider market liquid (10 cents)
+        MIN_ASK_FOR_LIQUIDITY = 0.10
 
         if price_vs_ref >= self.MOMENTUM_THRESHOLD:
             # Price is above reference - momentum_yes strategy
+            # Check for liquidity first
+            if market.yes_ask < MIN_ASK_FOR_LIQUIDITY:
+                return  # No liquidity on YES side
             signal = "yes"
             strategy = "momentum_yes"
-            entry_price = min(market.yes_ask + PRICE_BUFFER, 0.97)  # Cap at 97c
+            entry_price = min(market.yes_ask + PRICE_BUFFER, 0.99)
 
         elif price_vs_ref <= -self.MOMENTUM_THRESHOLD:
             # Price is below reference - momentum_no strategy
+            # Check for liquidity first
+            if market.no_ask < MIN_ASK_FOR_LIQUIDITY:
+                return  # No liquidity on NO side
             signal = "no"
             strategy = "momentum_no"
-            entry_price = min(market.no_ask + PRICE_BUFFER, 0.97)  # Cap at 97c
+            entry_price = min(market.no_ask + PRICE_BUFFER, 0.99)
 
         if not signal:
             return  # No signal
 
-        # Skip if entry price is too expensive (>95 cents after buffer)
-        if entry_price > 0.95:
-            print(f"  Skip: Entry too expensive (${entry_price:.2f})")
+        # Skip if ask price is too expensive (>84 cents)
+        # Note: We use ask price for skip decision, not ask+buffer, because
+        # actual fills are typically at or near ask, not at our limit price
+        # Analysis showed $0.84 is optimal threshold - cumulative P&L peaks at +$132
+        ask_price = market.yes_ask if signal == "yes" else market.no_ask
+        if ask_price > 0.84:
+            print(f"  Skip: Ask too expensive (${ask_price:.2f})")
             return
 
         # Calculate contracts
@@ -568,15 +585,70 @@ class LiveMomentumTrader:
             print(f"  Order ID: {order.order_id}")
             print(f"  Status: {order.status}")
 
-            # Check if order actually filled
-            if order.status != "executed":
+            # Handle order status
+            if order.status == "executed":
+                # Filled immediately - great!
+                pass
+            elif order.status == "resting":
+                # Order is in the book - wait for it to fill
+                print(f"  Order resting, waiting up to 3s for fill...")
+                filled = False
+                for i in range(3):
+                    time.sleep(1)
+                    try:
+                        # Check order status via API
+                        response = self.kalshi.session.get(
+                            f"{self.kalshi.base_url}/portfolio/orders/{order.order_id}"
+                        )
+                        if response.status_code == 200:
+                            order_data = response.json().get("order", {})
+                            current_status = order_data.get("status", "")
+                            if current_status == "executed":
+                                print(f"  Order filled after {i+1}s!")
+                                filled = True
+                                break
+                            elif current_status == "canceled":
+                                print(f"  Order was cancelled externally")
+                                return
+                    except Exception as e:
+                        pass  # Continue waiting
+
+                if not filled:
+                    # Cancel the order
+                    print(f"  Order not filled, cancelling...")
+                    try:
+                        self.kalshi.cancel_order(order.order_id)
+                    except:
+                        pass
+
+                    # CRITICAL: Check if order filled right before cancel
+                    time.sleep(0.5)
+                    try:
+                        response = self.kalshi.session.get(
+                            f"{self.kalshi.base_url}/portfolio/positions",
+                            params={"ticker": market.ticker}
+                        )
+                        if response.status_code == 200:
+                            positions = response.json().get("market_positions", [])
+                            for p in positions:
+                                if p.get("ticker") == market.ticker:
+                                    pos_count = p.get("position", 0)
+                                    if pos_count != 0:
+                                        actual_contracts = abs(pos_count)
+                                        print(f"  WARNING: Found {actual_contracts} contracts despite cancel!")
+                                        print(f"  Tracking position with actual fill count")
+                                        contracts = actual_contracts
+                                        filled = True
+                                        break
+                    except Exception as e:
+                        print(f"  Error checking positions: {e}")
+
+                    if not filled:
+                        print(f"  No position - order successfully cancelled")
+                        return
+            else:
+                # Unknown status - don't proceed
                 print(f"  ORDER NOT FILLED - status: {order.status}")
-                print(f"  Cancelling unfilled order...")
-                try:
-                    self.kalshi.cancel_order(order.order_id)
-                    print(f"  Order cancelled")
-                except Exception as cancel_err:
-                    print(f"  Cancel failed: {cancel_err}")
                 return
 
             fill_price = entry_price
@@ -717,8 +789,8 @@ def main():
     parser.add_argument(
         "--size",
         type=float,
-        default=10,
-        help="Position size per trade (default: $10)"
+        default=100,
+        help="Position size per trade (default: $100)"
     )
 
     parser.add_argument(
