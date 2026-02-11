@@ -131,6 +131,57 @@ class LiveMomentumTrader:
             )
         """)
 
+        # Snapshots table - captures every 2-second polling cycle
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+
+                -- Market info
+                ticker TEXT,
+                reference_price REAL,
+                minutes_left INTEGER,
+
+                -- Multi-exchange BTC prices
+                coinbase_price REAL,
+                kraken_price REAL,
+                bitstamp_price REAL,
+                gemini_price REAL,
+                median_price REAL,
+                exchange_spread REAL,
+
+                -- Derived metrics
+                price_vs_ref REAL,
+
+                -- Kalshi market data
+                yes_bid REAL,
+                yes_ask REAL,
+                no_bid REAL,
+                no_ask REAL,
+                implied_prob REAL,
+
+                -- Position state
+                has_position INTEGER DEFAULT 0,
+                position_side TEXT,
+                position_contracts INTEGER,
+
+                -- Signal state
+                signal TEXT,
+                signal_skipped INTEGER DEFAULT 0,
+                skip_reason TEXT
+            )
+        """)
+
+        # Index for faster queries
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp
+            ON snapshots(timestamp)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_snapshots_ticker
+            ON snapshots(ticker)
+        """)
+
         conn.commit()
         conn.close()
 
@@ -190,6 +241,69 @@ class LiveMomentumTrader:
 
         conn.commit()
         conn.close()
+
+    def _log_snapshot(
+        self,
+        market: Optional[BTC15MMarket],
+        btc_prices,
+        price_vs_ref: Optional[float],
+        minutes_left: Optional[int],
+        signal: Optional[str] = None,
+        signal_skipped: bool = False,
+        skip_reason: Optional[str] = None
+    ):
+        """Log a 2-second polling snapshot to database"""
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+
+            # Calculate exchange spread
+            exchange_spread = None
+            if btc_prices:
+                prices = [p for p in [btc_prices.coinbase, btc_prices.kraken,
+                                      btc_prices.bitstamp, btc_prices.gemini] if p]
+                if len(prices) >= 2:
+                    exchange_spread = max(prices) - min(prices)
+
+            cursor.execute("""
+                INSERT INTO snapshots (
+                    timestamp, ticker, reference_price, minutes_left,
+                    coinbase_price, kraken_price, bitstamp_price, gemini_price,
+                    median_price, exchange_spread, price_vs_ref,
+                    yes_bid, yes_ask, no_bid, no_ask, implied_prob,
+                    has_position, position_side, position_contracts,
+                    signal, signal_skipped, skip_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                datetime.now(timezone.utc).isoformat(),
+                market.ticker if market else None,
+                market.reference_price if market else None,
+                minutes_left,
+                btc_prices.coinbase if btc_prices else None,
+                btc_prices.kraken if btc_prices else None,
+                btc_prices.bitstamp if btc_prices else None,
+                btc_prices.gemini if btc_prices else None,
+                btc_prices.median_price if btc_prices else None,
+                exchange_spread,
+                price_vs_ref,
+                market.yes_bid if market else None,
+                market.yes_ask if market else None,
+                market.no_bid if market else None,
+                market.no_ask if market else None,
+                market.implied_up_prob if market else None,
+                1 if self.current_position else 0,
+                self.current_position["side"] if self.current_position else None,
+                self.current_position["contracts"] if self.current_position else None,
+                signal,
+                1 if signal_skipped else 0,
+                skip_reason
+            ))
+
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            # Don't let snapshot logging crash the trader
+            pass
 
     def _check_stop_loss(self, current_btc: float) -> bool:
         """
@@ -448,6 +562,7 @@ class LiveMomentumTrader:
 
         if not btc_price:
             print(f"[{now.strftime('%H:%M:%S')}] Failed to get BTC price")
+            self._log_snapshot(None, btc_prices, None, None)
             return
 
         # Sync with Kalshi's actual positions (catches race conditions)
@@ -473,6 +588,7 @@ class LiveMomentumTrader:
 
         if not market or market.reference_price <= 0:
             print(f"[{now.strftime('%H:%M:%S')}] No active market")
+            self._log_snapshot(None, btc_prices, None, None)
             return
 
         # Calculate time remaining
@@ -497,10 +613,13 @@ class LiveMomentumTrader:
 
         # If we have a position, just wait for settlement
         if self.current_position:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left)
             return
 
         # Entry rules - only trade in reasonable time window
         if minutes_left > 12:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal_skipped=True, skip_reason="too_early")
             return  # Too early, wait for clearer signal
 
         # Check momentum conditions - ONLY 0.20%+ signals
@@ -521,6 +640,8 @@ class LiveMomentumTrader:
             # Price is above reference - momentum_yes strategy
             # Check for liquidity first
             if market.yes_ask < MIN_ASK_FOR_LIQUIDITY:
+                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                  signal="yes", signal_skipped=True, skip_reason="no_liquidity")
                 return  # No liquidity on YES side
             signal = "yes"
             strategy = "momentum_yes"
@@ -530,12 +651,15 @@ class LiveMomentumTrader:
             # Price is below reference - momentum_no strategy
             # Check for liquidity first
             if market.no_ask < MIN_ASK_FOR_LIQUIDITY:
+                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                  signal="no", signal_skipped=True, skip_reason="no_liquidity")
                 return  # No liquidity on NO side
             signal = "no"
             strategy = "momentum_no"
             entry_price = min(market.no_ask + PRICE_BUFFER, 0.99)
 
         if not signal:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left)
             return  # No signal
 
         # Skip if ask price is too expensive (>84 cents)
@@ -545,6 +669,9 @@ class LiveMomentumTrader:
         ask_price = market.yes_ask if signal == "yes" else market.no_ask
         if ask_price > 0.84:
             print(f"  Skip: Ask too expensive (${ask_price:.2f})")
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal=signal, signal_skipped=True,
+                              skip_reason=f"ask_too_high_{ask_price:.2f}")
             return
 
         # Calculate contracts
@@ -557,12 +684,15 @@ class LiveMomentumTrader:
         # Check balance
         if cost > self.balance:
             print(f"  Skip: Insufficient balance (${cost:.2f} > ${self.balance:.2f})")
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal=signal, signal_skipped=True, skip_reason="insufficient_balance")
             return
 
         # Execute trade
         if self.dry_run:
             print(f"\n  *** DRY RUN: Would buy {contracts} {signal.upper()} @ ${entry_price:.2f} ***")
             print(f"  Strategy: {strategy}, Signal: {price_vs_ref:+.2%}")
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left, signal=signal)
             return
 
         # LIVE ORDER
@@ -684,8 +814,13 @@ class LiveMomentumTrader:
             print(f"  Balance: ${self.balance:.2f}")
             print()
 
+            # Log snapshot with trade signal
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left, signal=signal)
+
         except Exception as e:
             print(f"  ORDER ERROR: {e}")
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal=signal, signal_skipped=True, skip_reason=f"order_error")
 
     def _settle_position(self):
         """Settle current position at market close"""

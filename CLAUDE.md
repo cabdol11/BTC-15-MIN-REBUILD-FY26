@@ -43,18 +43,18 @@ Kalshi cryptocurrency trading system targeting:
 
 ## Current Phase: LIVE TRADING (KXBTC15M 15-Minute Momentum)
 
-### Status: LIVE with Real Money
-**As of Feb 10, 2026**: Live trading active with optimized entry threshold.
+### Status: PAUSED for Analysis
+**As of Feb 10, 2026**: Live trading paused. Snapshot logging added for comprehensive data collection.
 
 | Metric | Value |
 |--------|-------|
-| Total Trades | 97 |
-| Live Record | 83W / 14L (85.6%) |
-| Account Balance | $457.12 |
+| Total Trades | 128 |
+| Live Record | 108W / 19L (84.4%) |
 | Position Size | $50 per trade |
 | Skip Threshold | Ask > $0.84 |
 | Kill Switch | 3 consecutive losses |
 | Stop Loss | DISABLED |
+| Snapshot Logging | ENABLED (2-second intervals) |
 
 **Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement. Skip trades where ask price > $0.84 (EV-optimized threshold).
 
@@ -81,6 +81,7 @@ python -c "import sqlite3; c=sqlite3.connect('data/live_trades_15m.db').cursor()
 
 | Collector | Database | Interval | Purpose |
 |-----------|----------|----------|---------|
+| **Live Trader Snapshots** | `data/live_trades_15m.db` | 2s | High-frequency market data |
 | Enhanced 15-min | `data/enhanced_markets.db` | 20s | Primary strategy data |
 | Hourly Strikes | `data/hourly_markets.db` | 60s | Volatility/strike analysis |
 | Hourly Paper Trader | `data/paper_trades_hourly.db` | 30s | ATM YES paper trading |
@@ -788,6 +789,42 @@ entry_price = min(ask + PRICE_BUFFER, 0.99)
 
 **Why check ask, not ask+buffer**: We were missing trades because ask ($0.88) + buffer ($0.09) = $0.97 triggered skip, but actual fill would have been ~$0.88 which is profitable.
 
+### From Full-Day Live Trading (Feb 10, 2026)
+
+#### Daily Performance Summary
+| Metric | Value |
+|--------|-------|
+| Trades | 37 |
+| Wins | 30 (81.1%) |
+| Losses | 7 |
+| P&L | -$198.12 |
+
+#### Why Negative P&L Despite 81% Win Rate
+The asymmetric payoff structure at high entry prices:
+
+| Entry Price | Avg Win | Loss | Breakeven WR |
+|-------------|---------|------|--------------|
+| $0.70 | ~$28 | -$50 | 64% |
+| $0.85 | ~$7 | -$50 | 87% |
+| $0.90 | ~$5 | -$50 | 91% |
+| $0.99 | ~$0.30 | -$100 | 99.7% |
+
+**Key culprits:**
+1. One trade at $0.99 entry (before $50 size applied) = -$99.99 loss
+2. Six losses at ~$50 each = -$297 total
+3. Wins averaged only ~$6-7 each = +$195 total
+
+**Lesson**: At 81% WR with current entry price distribution, strategy is barely breakeven. Need either higher WR or lower entry prices to be consistently profitable. However, one bad day doesn't invalidate the strategy - variance is expected.
+
+#### Snapshot Logging Added
+To improve future analysis, added comprehensive 2-second snapshot logging:
+- All multi-exchange BTC prices
+- Full Kalshi orderbook (yes/no bid/ask)
+- Signal states and skip reasons
+- Position tracking
+
+This provides ~1,800 data points per hour for post-hoc analysis.
+
 ---
 
 ## Risk Management Rules (For Future Trading)
@@ -832,6 +869,29 @@ These rules apply once we have statistically validated strategies:
 - Distance from strike over time
 - Implied probability at each strike
 
+### live_trades_15m.db
+
+**trades table:**
+- Entry: ticker, strategy, side, contracts, entry_price, entry_time
+- Conditions: btc_price, reference_price, price_vs_ref, implied_prob, minutes_left
+- Order: order_id, fill_price
+- Settlement: settled, settlement_price, settlement_time, result, pnl
+
+**snapshots table (NEW - Feb 10, 2026):**
+Captures every 2-second polling cycle for comprehensive analysis (~1,800 rows/hour).
+- Timing: timestamp, ticker, minutes_left
+- Multi-exchange prices: coinbase_price, kraken_price, bitstamp_price, gemini_price, median_price, exchange_spread
+- Market data: reference_price, price_vs_ref, yes_bid, yes_ask, no_bid, no_ask, implied_prob
+- Position state: has_position, position_side, position_contracts
+- Signal tracking: signal (yes/no/null), signal_skipped (0/1), skip_reason
+
+**Skip reasons tracked:**
+- `too_early` - More than 12 min to settlement
+- `no_liquidity` - Ask price below $0.10
+- `ask_too_high_X.XX` - Ask exceeded $0.84 threshold
+- `insufficient_balance` - Not enough funds
+- `order_error` - Trade execution failed
+
 ### paper_trades_hourly.db
 
 **paper_trades table:**
@@ -854,4 +914,4 @@ These rules apply once we have statistically validated strategies:
 
 ---
 
-*Last updated: Feb 10, 2026 - LIVE TRADING ACTIVE: 83W/14L (85.6%), Balance $457.12, Skip threshold $0.84, Position size $50*
+*Last updated: Feb 10, 2026 - LIVE TRADING PAUSED: 108W/19L (84.4%), Skip threshold $0.84, Position size $50, Snapshot logging enabled*
