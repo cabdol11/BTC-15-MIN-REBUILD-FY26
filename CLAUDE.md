@@ -43,20 +43,30 @@ Kalshi cryptocurrency trading system targeting:
 
 ## Current Phase: LIVE TRADING (KXBTC15M 15-Minute Momentum)
 
-### Status: PAUSED for Analysis
-**As of Feb 10, 2026**: Live trading paused. Snapshot logging added for comprehensive data collection.
+### Status: LIVE TRADING (Optimized Feb 15, 2026)
+**As of Feb 16, 2026**: Live trading with $0.80 entry cap, US session block, parallel polling.
 
 | Metric | Value |
 |--------|-------|
-| Total Trades | 128 |
-| Live Record | 108W / 19L (84.4%) |
+| Total Trades (cap) | 40 settled (28 ASIA+EUROPE) |
 | Position Size | $50 per trade |
-| Skip Threshold | Ask > $0.84 |
+| Entry Price Cap | $0.80 (hard cap on limit order price) |
+| Price Buffer | $0.04 (was $0.09) |
+| Cycle Time | ~500ms (parallel, was ~2400ms sequential) |
 | Kill Switch | 3 consecutive losses |
 | Stop Loss | DISABLED |
-| Snapshot Logging | ENABLED (2-second intervals) |
+| Snapshot Logging | ENABLED (~500ms intervals) |
+| US Session Block | 16-24 UTC (10AM-6PM CST) — no trading |
+| Active Sessions | ASIA (00-08 UTC) + EUROPE (08-16 UTC) |
 
-**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement. Skip trades where ask price > $0.84 (EV-optimized threshold).
+**Strategy**: Buy YES when BTC >0.20% above reference, buy NO when BTC >0.20% below reference. Hold all positions to settlement. Entry price capped at $0.80. US session disabled — 72.7% WR vs 85.7% in ASIA+EUROPE.
+
+**Sunday Analysis (Feb 16, 2026) — ASIA+EUROPE only:**
+- 28 trades | 24W/4L | 85.7% WR | +$140.01 PnL
+- Wilson 95% CI: [68.5%, 94.3%], breakeven WR: 78.6%
+- Projected: $55/day | $386/week | $1,656/month
+- Verdict: Promising but need 50+ trades for statistical significance
+- Next full analysis: Sunday Feb 22
 
 **Run live trader**:
 ```bash
@@ -912,6 +922,83 @@ Captures every 2-second polling cycle for comprehensive analysis (~1,800 rows/ho
 
 > "Past performance is not indicative of future results, but it's the best indicator we have if the sample size is large enough."
 
+### From 2-Second Snapshot Analysis (Feb 12, 2026)
+
+#### The Win/Loss Asymmetry Problem (Root Cause Found)
+Despite 78-84% win rates, the trader was net negative because of asymmetric payoffs at high entry prices:
+
+| Entry Price | Win Payout | Loss Cost | Win:Loss Ratio | Breakeven WR |
+|-------------|-----------|-----------|----------------|--------------|
+| $0.65-0.69 | ~$22 | ~$50 | 2.2x | 68.5% |
+| $0.75-0.79 | ~$14 | ~$48 | 3.5x | 78.2% |
+| $0.80-0.84 | ~$10 | ~$49 | **5.1x** | 82.8% |
+| $0.90-0.95 | ~$4 | ~$49 | **11.9x** | 92.4% |
+
+At $0.90+ entry, you need 12 wins to cover 1 loss. Our 80% WR isn't close to the 92% breakeven.
+
+**Solution**: Cap entry price at $0.80. At this level, win:loss ratio is ~3x and our 80.8% WR comfortably exceeds the 75% breakeven. Simulation of 26 filtered trades: **+$92.28 P&L** vs -$323.40 baseline.
+
+#### Entry Timing Analysis (224 trades)
+| Minutes Left | Trades | Win Rate | P&L |
+|---|---|---|---|
+| 8 min | 20 | **60.0%** | **-$366.87** |
+| 7 min | 15 | 73.3% | -$133.76 |
+| 11 min | 29 | **93.1%** | **+$177.33** |
+| 9-10 min | 62 | 82.3% | -$75.27 |
+| 12 min | 78 | 80.8% | -$148.48 |
+
+The 7-8 min toxic window is largely explained by high entry prices at those times (avg $0.88-0.89). The $0.80 cap filters them automatically.
+
+#### Market Maker Fill Behavior (Critical Discovery)
+- **Fill price == limit price 100% of the time** (224/224 trades)
+- Market maker takes our FULL buffer as surplus — no price improvement
+- With $0.09 buffer and ask at $0.70, we pay $0.79 (not $0.70)
+- **Reduced buffer from $0.09 to $0.04**: saves ~$3/trade on 60 contracts
+- $0.80 cap ensures we never overpay regardless of buffer
+
+#### Early Profit-Taking Analysis (Not Needed)
+Simulated take-profit at 50-90% of max payout on filtered trades:
+- All take-profit levels UNDERPERFORMED hold-to-settlement
+- Of 5 losses: 3 were unsaveable (bid never exceeded entry), 2 had small exit windows
+- **Verdict**: With $0.80 entry cap, hold-to-settlement is optimal. The cap fixes the asymmetry; early exit just caps winners.
+
+#### Multi-Exchange Price Data
+- Avg Coinbase vs median difference: 0.03% ($18)
+- Max divergence: $649 (~1%)
+- 0.03% is 15% of the 0.20% momentum threshold — enough to flip marginal signals
+- **Verdict**: Keep multi-exchange median for signal accuracy. Kalshi settles on BRTI (multi-exchange aggregate).
+
+#### Polling Speed Optimization (Feb 12, 2026)
+Parallelized all API calls (Kalshi + 4 exchanges simultaneously):
+
+| Component | Sequential | Parallel |
+|---|---|---|
+| Kalshi market fetch | ~430ms | ~430ms (bottleneck) |
+| 4 exchange fetches | ~1,600ms | ~60-90ms (after warmup) |
+| **Total cycle** | **~2,400ms** | **~500ms** |
+
+- Gemini polled every other cycle (rate limit: 2/sec, cached on off-cycles)
+- Per-exchange sessions for thread safety
+- Timeouts reduced from 5s to 1.5s
+- Dynamic sleep: only pauses if cycle completes faster than 500ms floor
+
+#### Projected Performance (With $0.80 Cap + US Block)
+Based on 28 ASIA+EUROPE trades over 2.5 days:
+- **$55/day | $386/week | $1,656/month**
+- 11 trades/day at $5.00 avg profit per trade
+- Wilson 95% CI: [68.5%, 94.3%] — need 50+ trades to confirm significance
+
+### Session Analysis & US Block (Feb 15, 2026)
+
+**US session (16-24 UTC / 10AM-6PM CST) disabled** — data showed:
+- US: 72.7% WR, -$502 all-time (90% of total losses)
+- ASIA+EUROPE: 85.7% WR, +$140 under $0.80 cap
+- US volatility (sigma 2.11) whipsaws marginal 0.20-0.25% signals
+- All 24 US losses had signals in weakest band (0.20-0.25%)
+- Higher threshold (0.25%) would fix US (90% WR) but only 20-trade sample
+
+**Implementation**: `datetime.now(timezone.utc).hour` check at line 786-791, skip_reason="us_session"
+
 ---
 
-*Last updated: Feb 10, 2026 - LIVE TRADING PAUSED: 108W/19L (84.4%), Skip threshold $0.84, Position size $50, Snapshot logging enabled*
+*Last updated: Feb 16, 2026 - LIVE TRADING: Entry cap $0.80, Buffer $0.04, US session blocked, ASIA+EUROPE only, Parallel polling ~500ms, Position size $50*

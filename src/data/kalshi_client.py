@@ -329,6 +329,19 @@ class KalshiClient:
             print(f"Error fetching market {ticker}: {e}")
             return None
 
+    def get_market_raw(self, ticker: str) -> Optional[Dict]:
+        """Fetch single market by ticker, returning raw API dict.
+
+        Unlike get_market(), this preserves 'status' and 'result' fields
+        needed for settlement reconciliation.
+        """
+        try:
+            data = self._make_public_request(f"/markets/{ticker}")
+            return data.get("market")
+        except Exception as e:
+            print(f"Error fetching raw market {ticker}: {e}")
+            return None
+
     def _parse_markets(self, markets_data: List[Dict]) -> List[KalshiMarket]:
         """Parse market data from API response"""
         markets = []

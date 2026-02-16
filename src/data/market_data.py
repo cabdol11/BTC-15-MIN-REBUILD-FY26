@@ -117,12 +117,63 @@ class EnhancedMarketData:
     - Time-of-day context for regime detection
     """
 
+    # Tight timeouts — a slow exchange must not block the cycle
+    _TIMEOUT = 1.5
+
     def __init__(self):
         self.session = requests.Session()
         self.session.headers.update({'User-Agent': 'Mozilla/5.0'})
+        # Per-exchange sessions for thread safety
+        self._exchange_sessions = {
+            'coinbase': requests.Session(),
+            'kraken': requests.Session(),
+            'bitstamp': requests.Session(),
+            'gemini': requests.Session(),
+        }
+        for s in self._exchange_sessions.values():
+            s.headers.update({'User-Agent': 'Mozilla/5.0'})
+        # Gemini rate limit: 2/sec. Cache price and poll every other call.
+        self._gemini_cache: Optional[float] = None
+        self._gemini_cycle = 0
+
+    def get_multi_exchange_btc_parallel(self) -> MultiExchangePrice:
+        """Get BTC prices from all BRTI constituent exchanges in parallel.
+        Gemini is polled every other cycle (rate limit: 2/sec)."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        self._gemini_cycle += 1
+        poll_gemini = (self._gemini_cycle % 2 == 0)
+
+        futures = {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures['coinbase'] = pool.submit(self._get_coinbase_btc)
+            futures['kraken'] = pool.submit(self._get_kraken_btc)
+            futures['bitstamp'] = pool.submit(self._get_bitstamp_btc)
+            if poll_gemini:
+                futures['gemini'] = pool.submit(self._get_gemini_btc)
+
+        results = {}
+        for name, future in futures.items():
+            try:
+                results[name] = future.result(timeout=2.0)
+            except Exception:
+                results[name] = None
+
+        # Update Gemini cache or use cached value
+        if poll_gemini:
+            self._gemini_cache = results.get('gemini')
+        gemini_price = self._gemini_cache if not poll_gemini else results.get('gemini')
+
+        return MultiExchangePrice(
+            timestamp=datetime.now(timezone.utc),
+            coinbase=results.get('coinbase'),
+            kraken=results.get('kraken'),
+            bitstamp=results.get('bitstamp'),
+            gemini=gemini_price
+        )
 
     def get_multi_exchange_btc(self) -> MultiExchangePrice:
-        """Get BTC prices from all BRTI constituent exchanges"""
+        """Get BTC prices from all BRTI constituent exchanges (sequential fallback)"""
         return MultiExchangePrice(
             timestamp=datetime.now(timezone.utc),
             coinbase=self._get_coinbase_btc(),
@@ -133,9 +184,9 @@ class EnhancedMarketData:
 
     def _get_coinbase_btc(self) -> Optional[float]:
         try:
-            r = self.session.get(
+            r = self._exchange_sessions['coinbase'].get(
                 "https://api.coinbase.com/v2/prices/BTC-USD/spot",
-                timeout=5
+                timeout=self._TIMEOUT
             )
             r.raise_for_status()
             return float(r.json()["data"]["amount"])
@@ -148,10 +199,10 @@ class EnhancedMarketData:
 
     def _get_kraken_btc(self) -> Optional[float]:
         try:
-            r = self.session.get(
+            r = self._exchange_sessions['kraken'].get(
                 "https://api.kraken.com/0/public/Ticker",
                 params={"pair": "XBTUSD"},
-                timeout=5
+                timeout=self._TIMEOUT
             )
             r.raise_for_status()
             data = r.json()
@@ -163,9 +214,9 @@ class EnhancedMarketData:
 
     def _get_bitstamp_btc(self) -> Optional[float]:
         try:
-            r = self.session.get(
+            r = self._exchange_sessions['bitstamp'].get(
                 "https://www.bitstamp.net/api/v2/ticker/btcusd/",
-                timeout=5
+                timeout=self._TIMEOUT
             )
             r.raise_for_status()
             return float(r.json()["last"])
@@ -174,9 +225,9 @@ class EnhancedMarketData:
 
     def _get_gemini_btc(self) -> Optional[float]:
         try:
-            r = self.session.get(
+            r = self._exchange_sessions['gemini'].get(
                 "https://api.gemini.com/v1/pubticker/btcusd",
-                timeout=5
+                timeout=self._TIMEOUT
             )
             r.raise_for_status()
             return float(r.json()["last"])

@@ -24,6 +24,7 @@ Usage:
 import argparse
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, List
 import sys
@@ -73,6 +74,7 @@ class LiveMomentumTrader:
         # Current position
         self.current_position: Optional[Dict] = None
         self.stop_attempted = False  # Flag to prevent repeated stop attempts
+        self._last_cancelled_ticker: Optional[str] = None  # Block re-entry after cancel
 
         # Session tracking
         self.session_start = datetime.now()
@@ -81,6 +83,12 @@ class LiveMomentumTrader:
 
         # Initialize database
         self._init_db()
+
+        # Reconcile any unsettled trades from previous sessions
+        self._reconcile_unsettled_trades()
+
+        # Cycle counter for periodic balance sync
+        self._cycle_count = 0
 
     def _verify_connection(self) -> float:
         """Verify Kalshi API connection and return balance"""
@@ -182,8 +190,99 @@ class LiveMomentumTrader:
             ON snapshots(ticker)
         """)
 
+        # Migration: add kalshi_result column if missing
+        try:
+            cursor.execute("ALTER TABLE trades ADD COLUMN kalshi_result TEXT")
+        except sqlite3.OperationalError:
+            pass  # Column already exists
+
         conn.commit()
         conn.close()
+
+    def _reconcile_unsettled_trades(self):
+        """Reconcile unsettled trades from previous sessions using Kalshi's authoritative result."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, ticker, side, contracts, entry_price FROM trades WHERE settled = 0")
+        unsettled = cursor.fetchall()
+        conn.close()
+
+        if not unsettled:
+            return
+
+        print(f"\n--- STARTUP RECONCILIATION: {len(unsettled)} unsettled trade(s) ---")
+
+        for trade_id, ticker, side, contracts, entry_price in unsettled:
+            raw = self.kalshi.get_market_raw(ticker)
+            if not raw:
+                print(f"  [{trade_id}] {ticker}: Could not fetch from API, skipping")
+                continue
+
+            status = raw.get("status", "")
+            result_field = raw.get("result", "")
+
+            if status == "settled" and result_field:
+                # Kalshi has settled this market - determine win/loss
+                # result_field is "yes" or "no"
+                won = (side == result_field)
+
+                if won:
+                    gross = contracts * 1.0
+                    fee = gross * 0.007
+                    pnl = gross - fee - (contracts * entry_price)
+                else:
+                    pnl = -(contracts * entry_price)
+
+                result_str = "WIN" if won else "LOSS"
+                self._log_trade_settlement(trade_id, 0, result_str, pnl, kalshi_result=result_field)
+
+                print(f"  [{trade_id}] {ticker}: {result_str} (kalshi={result_field}, side={side}, pnl=${pnl:+.2f})")
+
+                if won:
+                    self.consecutive_losses = 0
+                else:
+                    self.consecutive_losses += 1
+
+            elif status == "active":
+                # Market still active - check if close_time is in the future
+                close_time = self._parse_close_time_from_ticker(ticker)
+                if close_time > datetime.now(timezone.utc):
+                    print(f"  [{trade_id}] {ticker}: Still active, adopting as current position")
+                    self.current_position = {
+                        "ticker": ticker,
+                        "side": side,
+                        "contracts": contracts,
+                        "entry_price": entry_price,
+                        "entry_time": datetime.now(timezone.utc),
+                        "close_time": close_time,
+                        "strategy": f"momentum_{side}",
+                        "reference_price": raw.get("floor_strike", 0) or 0,
+                        "price_vs_ref": 0,
+                        "db_id": trade_id,
+                    }
+                else:
+                    print(f"  [{trade_id}] {ticker}: Active but past close_time, will settle soon")
+            else:
+                print(f"  [{trade_id}] {ticker}: status={status}, result={result_field} - unknown state")
+
+        # Sync balance from Kalshi after reconciliation
+        self._sync_balance()
+        print("--- RECONCILIATION COMPLETE ---\n")
+
+    def _sync_balance(self):
+        """Sync local balance with Kalshi's authoritative balance."""
+        if self.dry_run:
+            return
+        try:
+            actual = self.kalshi.get_balance()
+            if actual <= 0:
+                return  # API error, don't overwrite
+            drift = abs(actual - self.balance)
+            if drift > 1.00:
+                print(f"  BALANCE DRIFT: local=${self.balance:.2f} kalshi=${actual:.2f} (drift=${drift:.2f})")
+            self.balance = actual
+        except Exception as e:
+            print(f"  Balance sync error: {e}")
 
     def _log_trade_entry(self, trade: Dict) -> int:
         """Log trade entry to database, returns trade ID"""
@@ -218,7 +317,7 @@ class LiveMomentumTrader:
 
         return trade_id
 
-    def _log_trade_settlement(self, trade_id: int, settlement_price: float, result: str, pnl: float):
+    def _log_trade_settlement(self, trade_id: int, settlement_price: float, result: str, pnl: float, kalshi_result: str = None):
         """Log trade settlement to database"""
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
@@ -229,13 +328,15 @@ class LiveMomentumTrader:
                 settlement_price = ?,
                 settlement_time = ?,
                 result = ?,
-                pnl = ?
+                pnl = ?,
+                kalshi_result = ?
             WHERE id = ?
         """, (
             settlement_price,
             datetime.now(timezone.utc).isoformat(),
             result,
             pnl,
+            kalshi_result,
             trade_id
         ))
 
@@ -433,8 +534,14 @@ class LiveMomentumTrader:
         # Clear position
         self.current_position = None
 
-    def run(self, interval: int = 15):
-        """Main live trading loop"""
+    def run(self, interval: float = 0.5):
+        """Main live trading loop.
+
+        With parallel API fetching, each cycle takes ~450-600ms.
+        The interval parameter sets a MINIMUM cycle time floor to respect
+        rate limits (Gemini: 2/sec, Coinbase: 3/sec).
+        Default 0.5s = max ~2 cycles/sec, well within all limits.
+        """
         self._print_header()
 
         try:
@@ -445,11 +552,25 @@ class LiveMomentumTrader:
                     print("Trading halted. Review strategy before continuing.")
                     break
 
+                cycle_start = time.monotonic()
                 self._trading_cycle()
-                time.sleep(interval)
+                cycle_elapsed = time.monotonic() - cycle_start
+
+                # Dynamic sleep: only sleep if cycle was faster than minimum interval
+                remaining = interval - cycle_elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
 
         except KeyboardInterrupt:
             print("\n\nShutting down...")
+            if self.current_position:
+                pos = self.current_position
+                print(f"\n  OPEN POSITION (will reconcile on next startup):")
+                print(f"    Ticker: {pos['ticker']}")
+                print(f"    Side: {pos['side'].upper()}")
+                print(f"    Contracts: {pos['contracts']}")
+                print(f"    Entry: ${pos['entry_price']:.2f}")
+                print(f"    DB ID: {pos.get('db_id', 'N/A')}")
             self._print_summary()
 
     def _print_header(self):
@@ -546,18 +667,67 @@ class LiveMomentumTrader:
                     "close_time": close_time,
                     "strategy": f"momentum_{side}",
                     "reference_price": ref_price,
+                    "price_vs_ref": 0,
+                    "btc_price": 0,
+                    "implied_prob": 0,
+                    "minutes_left": 0,
                 }
+
+                # Log to DB if no unsettled trade exists for this ticker
+                conn = sqlite3.connect(self.db_path)
+                cursor = conn.cursor()
+                cursor.execute("SELECT id FROM trades WHERE ticker = ? AND settled = 0", (ticker,))
+                existing = cursor.fetchone()
+                conn.close()
+
+                if existing:
+                    self.current_position["db_id"] = existing[0]
+                else:
+                    db_id = self._log_trade_entry(self.current_position)
+                    self.current_position["db_id"] = db_id
+
                 return
         except Exception as e:
             # Don't crash on sync errors
             pass
 
+        # If we got here, no ghost position found — safe to clear cancel cooldown
+        self._last_cancelled_ticker = None
+
     def _trading_cycle(self):
-        """Execute one trading cycle"""
+        """Execute one trading cycle.
+        Kalshi market fetch and exchange price fetches run in parallel
+        to minimize cycle time (~450ms vs ~2400ms sequential)."""
         now = datetime.now()
 
-        # Get BTC price from multiple exchanges (median for BRTI accuracy)
-        btc_prices = self.market_data.get_multi_exchange_btc()
+        # Periodic balance sync (~every 10 minutes at ~500ms interval = 1200 cycles)
+        self._cycle_count += 1
+        if self._cycle_count % 1200 == 0:
+            self._sync_balance()
+
+        # PARALLEL FETCH: Kalshi market + all exchange prices simultaneously
+        # This is the critical optimization — cuts cycle from ~2.4s to ~450ms
+        market = None
+        btc_prices = None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            kalshi_future = pool.submit(self.market_client.get_active_market)
+            btc_future = pool.submit(self.market_data.get_multi_exchange_btc_parallel)
+
+            try:
+                market = kalshi_future.result(timeout=3.0)
+            except Exception:
+                market = None
+
+            try:
+                btc_prices = btc_future.result(timeout=3.0)
+            except Exception:
+                from src.data.market_data import MultiExchangePrice
+                btc_prices = MultiExchangePrice(
+                    timestamp=datetime.now(timezone.utc),
+                    coinbase=None, kraken=None, bitstamp=None, gemini=None
+                )
+
         btc_price = btc_prices.median_price or btc_prices.coinbase
 
         if not btc_price:
@@ -571,20 +741,11 @@ class LiveMomentumTrader:
 
         # Check for settlement on open position
         if self.current_position:
-            # Stop loss DISABLED (Feb 8, 2026) - execution issues caused $372 loss
-            # Original strategy holds all positions to settlement
-            # if self._check_stop_loss(btc_price):
-            #     self._execute_stop_loss(btc_price)
-            #     return
-
-            # Check for settlement
             now_utc = datetime.now(timezone.utc)
             if now_utc >= self.current_position["close_time"]:
+                self._log_snapshot(None, btc_prices, None, None)
                 self._settle_position()
                 return
-
-        # Get active Kalshi market
-        market = self.market_client.get_active_market()
 
         if not market or market.reference_price <= 0:
             print(f"[{now.strftime('%H:%M:%S')}] No active market")
@@ -616,6 +777,19 @@ class LiveMomentumTrader:
             self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left)
             return
 
+        # Block re-entry after a cancelled resting order until _sync_position confirms clean
+        if self._last_cancelled_ticker == market.ticker:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal_skipped=True, skip_reason="cancel_cooldown")
+            return
+
+        # Skip US session (16-24 UTC) - 72.7% WR vs 85%+ in ASIA/EUROPE
+        current_hour = datetime.now(timezone.utc).hour
+        if 16 <= current_hour < 24:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal_skipped=True, skip_reason="us_session")
+            return
+
         # Entry rules - only trade in reasonable time window
         if minutes_left > 12:
             self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
@@ -627,11 +801,13 @@ class LiveMomentumTrader:
         strategy = None
 
         # Price buffer to ensure fills
-        # 5 cents was not enough - orders were "resting" instead of filling
-        # 30 cents was too aggressive - caused all entries to hit $0.97 cap
-        # 15 cents was missing opportunities - Kalshi reprices before we catch moves
-        # 9 cents to catch faster moves while still ensuring fills
-        PRICE_BUFFER = 0.09
+        # Historical: 5c too low (resting), 30c too high ($0.97), 15c missed moves
+        # 9c worked at 2.4s cycles. With parallel polling (~500ms cycles), we detect
+        # signals faster so the ask has less time to move. Reduced to 4c:
+        # - Still above typical bid-ask spread (~2-3c)
+        # - $0.80 cap limits max overpay regardless
+        # - Faster cycles = less price drift between detection and order
+        PRICE_BUFFER = 0.04
 
         # Minimum ask price to consider market liquid (10 cents)
         MIN_ASK_FOR_LIQUIDITY = 0.10
@@ -645,7 +821,12 @@ class LiveMomentumTrader:
                 return  # No liquidity on YES side
             signal = "yes"
             strategy = "momentum_yes"
-            entry_price = min(market.yes_ask + PRICE_BUFFER, 0.99)
+            # Cap entry at $0.80: analysis of 224 trades shows entries <= $0.80
+            # have 3:1 win:loss ratio with 80.8% WR above 75% breakeven.
+            # Market maker fills at our limit price (no improvement), so the
+            # cap directly controls our cost basis.
+            MAX_ENTRY_PRICE = 0.80
+            entry_price = min(market.yes_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
 
         elif price_vs_ref <= -self.MOMENTUM_THRESHOLD:
             # Price is below reference - momentum_no strategy
@@ -656,27 +837,18 @@ class LiveMomentumTrader:
                 return  # No liquidity on NO side
             signal = "no"
             strategy = "momentum_no"
-            entry_price = min(market.no_ask + PRICE_BUFFER, 0.99)
+            MAX_ENTRY_PRICE = 0.80
+            entry_price = min(market.no_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
 
         if not signal:
             self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left)
             return  # No signal
 
-        # Skip if ask price is too expensive (>84 cents)
-        # Note: We use ask price for skip decision, not ask+buffer, because
-        # actual fills are typically at or near ask, not at our limit price
-        # Analysis showed $0.84 is optimal threshold - cumulative P&L peaks at +$132
-        ask_price = market.yes_ask if signal == "yes" else market.no_ask
-        if ask_price > 0.84:
-            print(f"  Skip: Ask too expensive (${ask_price:.2f})")
-            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
-                              signal=signal, signal_skipped=True,
-                              skip_reason=f"ask_too_high_{ask_price:.2f}")
-            return
-
         # Calculate contracts
         contracts = int(self.position_size / entry_price)
         if contracts <= 0:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal=signal, signal_skipped=True, skip_reason="zero_contracts")
             return
 
         cost = contracts * entry_price
@@ -726,20 +898,18 @@ class LiveMomentumTrader:
                 for i in range(3):
                     time.sleep(1)
                     try:
-                        # Check order status via API
-                        response = self.kalshi.session.get(
-                            f"{self.kalshi.base_url}/portfolio/orders/{order.order_id}"
-                        )
-                        if response.status_code == 200:
-                            order_data = response.json().get("order", {})
-                            current_status = order_data.get("status", "")
-                            if current_status == "executed":
-                                print(f"  Order filled after {i+1}s!")
-                                filled = True
-                                break
-                            elif current_status == "canceled":
-                                print(f"  Order was cancelled externally")
-                                return
+                        # Check order status via authenticated API
+                        order_data = self.kalshi._make_auth_request(
+                            "GET", f"/portfolio/orders/{order.order_id}"
+                        ).get("order", {})
+                        current_status = order_data.get("status", "")
+                        if current_status == "executed":
+                            print(f"  Order filled after {i+1}s!")
+                            filled = True
+                            break
+                        elif current_status == "canceled":
+                            print(f"  Order was cancelled externally")
+                            return
                     except Exception as e:
                         pass  # Continue waiting
 
@@ -754,31 +924,33 @@ class LiveMomentumTrader:
                     # CRITICAL: Check if order filled right before cancel
                     time.sleep(0.5)
                     try:
-                        response = self.kalshi.session.get(
-                            f"{self.kalshi.base_url}/portfolio/positions",
-                            params={"ticker": market.ticker}
-                        )
-                        if response.status_code == 200:
-                            positions = response.json().get("market_positions", [])
-                            for p in positions:
-                                if p.get("ticker") == market.ticker:
-                                    pos_count = p.get("position", 0)
-                                    if pos_count != 0:
-                                        actual_contracts = abs(pos_count)
-                                        print(f"  WARNING: Found {actual_contracts} contracts despite cancel!")
-                                        print(f"  Tracking position with actual fill count")
-                                        contracts = actual_contracts
-                                        filled = True
-                                        break
+                        positions = self.kalshi.get_positions()
+                        for p in positions:
+                            if p.get("ticker") == market.ticker:
+                                pos_count = p.get("position", 0)
+                                if pos_count != 0:
+                                    actual_contracts = abs(pos_count)
+                                    print(f"  WARNING: Found {actual_contracts} contracts despite cancel!")
+                                    print(f"  Tracking position with actual fill count")
+                                    contracts = actual_contracts
+                                    filled = True
+                                    break
                     except Exception as e:
                         print(f"  Error checking positions: {e}")
 
                     if not filled:
                         print(f"  No position - order successfully cancelled")
+                        # Block re-entry on this market until _sync_position confirms clean state
+                        self._last_cancelled_ticker = market.ticker
+                        self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                          signal=signal, signal_skipped=True, skip_reason="order_cancelled")
                         return
             else:
                 # Unknown status - don't proceed
                 print(f"  ORDER NOT FILLED - status: {order.status}")
+                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                  signal=signal, signal_skipped=True,
+                                  skip_reason=f"order_status_{order.status}")
                 return
 
             fill_price = entry_price
@@ -823,27 +995,36 @@ class LiveMomentumTrader:
                               signal=signal, signal_skipped=True, skip_reason=f"order_error")
 
     def _settle_position(self):
-        """Settle current position at market close"""
+        """Settle current position at market close using Kalshi's authoritative result."""
         if not self.current_position:
             return
 
         pos = self.current_position
+        kalshi_result = None
+        result_source = "LOCAL"
 
-        # Get current BTC price for settlement
-        ctx = self.market_data.get_full_context()
-        settlement_price = ctx.btc_prices.median_price or ctx.btc_price
-
-        if not settlement_price:
-            print("  Could not get settlement price - waiting...")
-            return
-
-        # Determine outcome
-        went_up = settlement_price >= pos["reference_price"]
-
-        if pos["side"] == "yes":
-            won = went_up
+        # Try Kalshi's authoritative result first
+        raw = self.kalshi.get_market_raw(pos["ticker"])
+        if raw and raw.get("status") == "settled" and raw.get("result"):
+            kalshi_result = raw["result"]  # "yes" or "no"
+            won = (pos["side"] == kalshi_result)
+            result_source = "KALSHI"
         else:
-            won = not went_up
+            # Fallback: local BTC price determination (Kalshi may take 1-5 min to settle)
+            ctx = self.market_data.get_full_context()
+            settlement_price = ctx.btc_prices.median_price or ctx.btc_price
+
+            if not settlement_price:
+                print("  Could not get settlement price - waiting...")
+                return
+
+            ref = pos.get("reference_price", 0)
+            if ref > 0:
+                went_up = settlement_price >= ref
+                won = (pos["side"] == "yes") == went_up
+            else:
+                print("  No reference price for local fallback - waiting...")
+                return
 
         # Calculate P&L
         if won:
@@ -862,7 +1043,7 @@ class LiveMomentumTrader:
 
         # Log to database (skip if synced position without db_id)
         if pos.get("db_id"):
-            self._log_trade_settlement(pos["db_id"], settlement_price, result, pnl)
+            self._log_trade_settlement(pos["db_id"], 0, result, pnl, kalshi_result=kalshi_result)
 
         # Record trade
         self.trades.append({
@@ -873,22 +1054,23 @@ class LiveMomentumTrader:
             "entry_price": pos["entry_price"],
             "result": result,
             "pnl": pnl,
-            "settlement_price": settlement_price,
+            "settlement_price": 0,
             "price_vs_ref": pos.get("price_vs_ref", 0)
         })
 
         # Print result
-        direction = "UP" if went_up else "DOWN"
-        margin = (settlement_price - pos["reference_price"]) / pos["reference_price"]
-
-        print(f"\n  *** SETTLEMENT: {result} ***")
+        print(f"\n  *** SETTLEMENT: {result} (source: {result_source}) ***")
         print(f"  {pos['strategy']}: {pos['contracts']} {pos['side'].upper()} @ ${pos['entry_price']:.2f}")
-        print(f"  BTC settled {direction} ({margin:+.2%})")
+        if kalshi_result:
+            print(f"  Kalshi result: {kalshi_result}")
         print(f"  P&L: ${pnl:+.2f}")
         print(f"  Balance: ${self.balance:.2f}")
         if self.consecutive_losses > 0:
             print(f"  Consecutive losses: {self.consecutive_losses}/{self.max_consecutive_losses}")
         print()
+
+        # Sync balance after every settlement
+        self._sync_balance()
 
         # Clear position
         self.current_position = None
@@ -924,15 +1106,15 @@ def main():
     parser.add_argument(
         "--size",
         type=float,
-        default=100,
-        help="Position size per trade (default: $100)"
+        default=50,
+        help="Position size per trade (default: $50)"
     )
 
     parser.add_argument(
         "--interval",
-        type=int,
-        default=2,
-        help="Check interval in seconds (default: 2)"
+        type=float,
+        default=0.5,
+        help="Minimum cycle interval in seconds (default: 0.5)"
     )
 
     parser.add_argument(
