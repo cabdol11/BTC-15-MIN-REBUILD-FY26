@@ -17,7 +17,7 @@ if env_path.exists():
                 os.environ.setdefault(key.strip(), value.strip())
 
 # API Keys
-POLYGON_API_KEY = os.getenv("POLYGON_API_KEY", "2ISy8D4yjByIWG_p2RKxCh4SHhJSCt8s")
+POLYGON_API_KEY = os.getenv("POLYGON_API_KEY", "")  # Set in .env — never hardcode
 KALSHI_API_KEY = os.getenv("KALSHI_API_KEY", "")
 KALSHI_API_SECRET = os.getenv("KALSHI_API_SECRET", "")
 

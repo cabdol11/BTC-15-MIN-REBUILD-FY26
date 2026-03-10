@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """
-LIVE Trader for 15-Minute Momentum Strategy
+LIVE Trader for 15-Minute Counter-Trend Strategy (V2)
 
 IMPORTANT: This script executes REAL trades with REAL money.
 
-Strategy (validated on 13/13 wins in paper trading):
-- Buy YES when price >0.20% above reference
-- Buy NO when price >0.20% below reference
-- Wait for settlement (no early exit)
+Strategy V2 (rebuilt March 2026 based on Feb 17 failure analysis):
+- TRIGGER: BTC must be >0.20% above OR below reference price
+- DIRECTION: Bet AGAINST the 30-minute BTC trend (mean-reversion)
+    Against trend: 86% WR | With trend: 53% WR (from live data analysis)
+- VOL FILTER: Skip medium-volatility regime (0.0019-0.0069% std dev)
+    Low vol: 91% WR | Medium vol: 35% WR (SKIP) | High vol: 78% WR
+- ENTRY CAP: $0.80 hard cap (entries above have negative EV)
+- HOLD to settlement (no early exit)
 
 Safety Features:
-- $10 fixed position size
-- Kill switch after 3 consecutive losses
-- Only 0.20%+ signals (validated threshold)
-- Database logging for all trades
-- Rate limiting protection
+- Kill switch after 3 consecutive losses (persists across restarts via DB)
+- Only 0.20%+ momentum threshold activates signals
+- Volatility regime filter blocks dangerous medium-vol markets
+- Database logging for all trades and snapshots
 
 Usage:
     python scripts/live_trade_15m.py                    # Live trading
@@ -22,6 +25,7 @@ Usage:
     python scripts/live_trade_15m.py --size 5           # $5 per trade
 """
 import argparse
+from collections import deque
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -47,8 +51,26 @@ class LiveMomentumTrader:
     Stop loss feature DISABLED (Feb 8, 2026) due to execution issues.
     """
 
-    MOMENTUM_THRESHOLD = 0.0020  # 0.20% - validated threshold
+    MOMENTUM_THRESHOLD = 0.0020  # 0.20% - activation threshold
     STRONG_SIGNAL_THRESHOLD = 0.0025  # 0.25% - signals above this don't use stop loss
+
+    # -------------------------------------------------------------------------
+    # FIX 1: Volatility regime filter (Feb 17 analysis — U-shaped WR curve)
+    #   LOW  vol (<0.0019% std dev): 91% WR  → TRADE
+    #   MED  vol (0.0019-0.0069%):  35% WR  → SKIP (danger zone)
+    #   HIGH vol (>0.0069%):        78% WR  → TRADE
+    # -------------------------------------------------------------------------
+    VOL_LOW_THRESHOLD = 0.000019    # 0.0019% as decimal std dev per 0.5s cycle
+    VOL_MED_UPPER     = 0.000069    # 0.0069% as decimal std dev per 0.5s cycle
+    VOL_LOOKBACK_COUNT = 60         # ~30s of prices at 0.5s/cycle for vol calc
+
+    # -------------------------------------------------------------------------
+    # FIX 2: Counter-trend signal (Feb 17 analysis)
+    #   AGAINST 30-min trend: 86% WR  ← use this
+    #   WITH    30-min trend: 53% WR
+    # -------------------------------------------------------------------------
+    TREND_LOOKBACK_MINUTES = 30
+    PRICE_HISTORY_MAXLEN   = 4800   # ~40 min of prices at 0.5s/cycle
 
     def __init__(
         self,
@@ -87,8 +109,14 @@ class LiveMomentumTrader:
         # Reconcile any unsettled trades from previous sessions
         self._reconcile_unsettled_trades()
 
+        # FIX 4: Restore kill switch state from DB (survives process restarts)
+        self._load_kill_switch_state()
+
         # Cycle counter for periodic balance sync
         self._cycle_count = 0
+
+        # Rolling price history for vol regime + counter-trend calculations
+        self._price_history: deque = deque(maxlen=self.PRICE_HISTORY_MAXLEN)
 
     def _verify_connection(self) -> float:
         """Verify Kalshi API connection and return balance"""
@@ -195,6 +223,13 @@ class LiveMomentumTrader:
             cursor.execute("ALTER TABLE trades ADD COLUMN kalshi_result TEXT")
         except sqlite3.OperationalError:
             pass  # Column already exists
+
+        # Migration: add V2 strategy columns to snapshots
+        for col_def in ["vol_regime TEXT", "trend_30m REAL"]:
+            try:
+                cursor.execute(f"ALTER TABLE snapshots ADD COLUMN {col_def}")
+            except sqlite3.OperationalError:
+                pass
 
         conn.commit()
         conn.close()
@@ -351,7 +386,9 @@ class LiveMomentumTrader:
         minutes_left: Optional[int],
         signal: Optional[str] = None,
         signal_skipped: bool = False,
-        skip_reason: Optional[str] = None
+        skip_reason: Optional[str] = None,
+        vol_regime: Optional[str] = None,
+        trend_30m: Optional[float] = None
     ):
         """Log a 2-second polling snapshot to database"""
         try:
@@ -373,8 +410,9 @@ class LiveMomentumTrader:
                     median_price, exchange_spread, price_vs_ref,
                     yes_bid, yes_ask, no_bid, no_ask, implied_prob,
                     has_position, position_side, position_contracts,
-                    signal, signal_skipped, skip_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    signal, signal_skipped, skip_reason,
+                    vol_regime, trend_30m
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 datetime.now(timezone.utc).isoformat(),
                 market.ticker if market else None,
@@ -397,7 +435,9 @@ class LiveMomentumTrader:
                 self.current_position["contracts"] if self.current_position else None,
                 signal,
                 1 if signal_skipped else 0,
-                skip_reason
+                skip_reason,
+                vol_regime,
+                trend_30m
             ))
 
             conn.commit()
@@ -584,10 +624,12 @@ class LiveMomentumTrader:
         print(f"Kill Switch: {self.max_consecutive_losses} consecutive losses")
         print(f"Started: {self.session_start.strftime('%Y-%m-%d %H:%M:%S')}")
         print()
-        print("STRATEGY (validated 13/13 wins in paper trading):")
-        print(f"  Buy YES when price >0.20% above ref")
-        print(f"  Buy NO when price >0.20% below ref")
-        print(f"  Hold all positions to settlement")
+        print("STRATEGY V2 (counter-trend + volatility regime filter):")
+        print(f"  Trigger:   BTC must move >0.20% from reference (activation)")
+        print(f"  Direction: BET AGAINST 30-min BTC trend (86% WR vs 53% with-trend)")
+        print(f"  Vol filter: Skip medium-vol 0.0019-0.0069% (35% WR danger zone)")
+        print(f"  Fallback:  Momentum-following if <30 min of session history")
+        print(f"  Entry cap: $0.80 hard cap | Hold all positions to settlement")
         print()
         if not self.dry_run:
             print("*** WARNING: EXECUTING REAL TRADES ***")
@@ -694,6 +736,104 @@ class LiveMomentumTrader:
         # If we got here, no ghost position found — safe to clear cancel cooldown
         self._last_cancelled_ticker = None
 
+    def _load_kill_switch_state(self):
+        """
+        FIX 4: Load consecutive loss count from DB on startup.
+
+        Prevents the kill switch from resetting to zero when the process
+        is restarted after hitting it. Reads the last N settled trades from
+        the DB and counts trailing losses from the most recent backward.
+        """
+        try:
+            conn = sqlite3.connect(self.db_path)
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT result FROM trades
+                WHERE settled = 1
+                ORDER BY id DESC
+                LIMIT ?
+            """, (self.max_consecutive_losses,))
+            recent = cursor.fetchall()
+            conn.close()
+
+            if not recent:
+                return
+
+            trailing_losses = 0
+            for (result,) in recent:
+                if result in ("LOSS", "STOP"):
+                    trailing_losses += 1
+                else:
+                    break  # Hit a win — streak is over
+
+            if trailing_losses > self.consecutive_losses:
+                self.consecutive_losses = trailing_losses
+                if trailing_losses >= self.max_consecutive_losses:
+                    print(f"\n*** KILL SWITCH PRE-ARMED: {trailing_losses} trailing losses from previous sessions ***")
+                elif trailing_losses > 0:
+                    print(f"  Loaded {trailing_losses} trailing loss(es) from previous session")
+        except Exception as e:
+            print(f"  Kill switch state load error: {e}")
+
+    # =========================================================================
+    # FIX 1 + FIX 2 — Helper methods added March 2026
+    # =========================================================================
+
+    def _get_volatility(self) -> float:
+        """
+        Realized volatility: std dev of recent per-cycle BTC returns.
+        Uses last VOL_LOOKBACK_COUNT prices (~30s at 0.5s/cycle).
+        """
+        prices = [p for _, p in list(self._price_history)[-self.VOL_LOOKBACK_COUNT:]]
+        if len(prices) < 5:
+            return 0.0
+        returns = [(prices[i] - prices[i-1]) / prices[i-1] for i in range(1, len(prices))]
+        mean_r = sum(returns) / len(returns)
+        variance = sum((r - mean_r) ** 2 for r in returns) / len(returns)
+        return variance ** 0.5
+
+    def _classify_vol_regime(self, vol: float) -> str:
+        """
+        Classify volatility into regime.
+        Returns: "low" | "medium" | "high"
+        Medium (0.0019-0.0069% std dev) = danger zone (35% WR) — skip it.
+        """
+        if vol < self.VOL_LOW_THRESHOLD:
+            return "low"        # 91% WR — trade
+        elif vol < self.VOL_MED_UPPER:
+            return "medium"     # 35% WR — SKIP
+        else:
+            return "high"       # 78% WR — trade
+
+    def _get_trend_30min(self) -> float:
+        """
+        30-minute BTC price trend as a fractional return.
+        Positive = uptrend, negative = downtrend, 0.0 = insufficient history.
+
+        Returns 0.0 if we have less than 25 minutes of data (early session).
+        """
+        if len(self._price_history) < 10:
+            return 0.0
+        now_utc = datetime.now(timezone.utc)
+        target = now_utc - timedelta(minutes=self.TREND_LOOKBACK_MINUTES)
+        history = list(self._price_history)
+
+        # Find price closest to the 30-min-ago timestamp
+        best_price = None
+        best_diff = float('inf')
+        for ts, price in history:
+            diff = abs((ts - target).total_seconds())
+            if diff < best_diff:
+                best_diff = diff
+                best_price = price
+
+        # Require a price within 5 minutes of target (session too short otherwise)
+        if best_price is None or best_diff > 300:
+            return 0.0
+
+        current = history[-1][1]
+        return (current - best_price) / best_price
+
     def _trading_cycle(self):
         """Execute one trading cycle.
         Kalshi market fetch and exchange price fetches run in parallel
@@ -790,59 +930,94 @@ class LiveMomentumTrader:
                               signal_skipped=True, skip_reason="us_session")
             return
 
-        # Entry rules - only trade in reasonable time window
+        # Entry rules: 9-12 min window only
+        # >12 min: too early, signal not reliable yet
+        # <9 min: toxic zone (60-73% WR from live data — skip)
+        # 9-12 min: valid window (82-93% WR by minute)
         if minutes_left > 12:
             self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
                               signal_skipped=True, skip_reason="too_early")
-            return  # Too early, wait for clearer signal
+            return
+        if minutes_left < 9:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal_skipped=True, skip_reason="late_entry_window")
+            return
 
-        # Check momentum conditions - ONLY 0.20%+ signals
+        # =====================================================================
+        # STRATEGY V2: Volatility regime filter + counter-trend signal
+        # =====================================================================
+
+        # Record current BTC price for rolling history (vol + trend calcs)
+        self._price_history.append((datetime.now(timezone.utc), btc_price))
+
+        # Constants
+        PRICE_BUFFER          = 0.04
+        MIN_ASK_FOR_LIQUIDITY = 0.10
+        MAX_ENTRY_PRICE       = 0.80
+
+        # --- FIX 1: Volatility regime filter ---
+        # Skip the medium-vol danger zone (0.0019-0.0069% std dev = 35% WR)
+        vol = self._get_volatility()
+        vol_regime = self._classify_vol_regime(vol)
+
+        if vol_regime == "medium":
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              signal_skipped=True, skip_reason="medium_vol",
+                              vol_regime=vol_regime)
+            return
+
+        # --- Momentum activation: price must have moved enough to trade ---
+        if abs(price_vs_ref) < self.MOMENTUM_THRESHOLD:
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              vol_regime=vol_regime)
+            return  # No activation
+
+        # --- FIX 2: Counter-trend direction ---
+        # Bet AGAINST the 30-minute BTC trend (86% WR) not WITH it (53% WR).
+        # If no trend history yet (<30 min), fall back to momentum-following.
         signal = None
         strategy = None
+        trend_30m = self._get_trend_30min()
 
-        # Price buffer to ensure fills
-        # Historical: 5c too low (resting), 30c too high ($0.97), 15c missed moves
-        # 9c worked at 2.4s cycles. With parallel polling (~500ms cycles), we detect
-        # signals faster so the ask has less time to move. Reduced to 4c:
-        # - Still above typical bid-ask spread (~2-3c)
-        # - $0.80 cap limits max overpay regardless
-        # - Faster cycles = less price drift between detection and order
-        PRICE_BUFFER = 0.04
-
-        # Minimum ask price to consider market liquid (10 cents)
-        MIN_ASK_FOR_LIQUIDITY = 0.10
-
-        if price_vs_ref >= self.MOMENTUM_THRESHOLD:
-            # Price is above reference - momentum_yes strategy
-            # Check for liquidity first
-            if market.yes_ask < MIN_ASK_FOR_LIQUIDITY:
-                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
-                                  signal="yes", signal_skipped=True, skip_reason="no_liquidity")
-                return  # No liquidity on YES side
-            signal = "yes"
-            strategy = "momentum_yes"
-            # Cap entry at $0.80: analysis of 224 trades shows entries <= $0.80
-            # have 3:1 win:loss ratio with 80.8% WR above 75% breakeven.
-            # Market maker fills at our limit price (no improvement), so the
-            # cap directly controls our cost basis.
-            MAX_ENTRY_PRICE = 0.80
-            entry_price = min(market.yes_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
-
-        elif price_vs_ref <= -self.MOMENTUM_THRESHOLD:
-            # Price is below reference - momentum_no strategy
-            # Check for liquidity first
-            if market.no_ask < MIN_ASK_FOR_LIQUIDITY:
-                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
-                                  signal="no", signal_skipped=True, skip_reason="no_liquidity")
-                return  # No liquidity on NO side
+        if trend_30m > 0:
+            # 30-min uptrend → fade it → bet DOWN (NO)
             signal = "no"
-            strategy = "momentum_no"
-            MAX_ENTRY_PRICE = 0.80
-            entry_price = min(market.no_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
+            strategy = "counter_trend_no"
+        elif trend_30m < 0:
+            # 30-min downtrend → fade it → bet UP (YES)
+            signal = "yes"
+            strategy = "counter_trend_yes"
+        else:
+            # Insufficient price history (<30 min in session) — fall back
+            if price_vs_ref >= self.MOMENTUM_THRESHOLD:
+                signal = "yes"
+                strategy = "momentum_yes"
+            elif price_vs_ref <= -self.MOMENTUM_THRESHOLD:
+                signal = "no"
+                strategy = "momentum_no"
 
         if not signal:
-            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left)
-            return  # No signal
+            self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                              vol_regime=vol_regime, trend_30m=trend_30m)
+            return
+
+        # --- Liquidity check + entry price (by determined signal direction) ---
+        if signal == "yes":
+            if market.yes_ask < MIN_ASK_FOR_LIQUIDITY:
+                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                  signal="yes", signal_skipped=True,
+                                  skip_reason="no_liquidity",
+                                  vol_regime=vol_regime, trend_30m=trend_30m)
+                return
+            entry_price = min(market.yes_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
+        else:  # "no"
+            if market.no_ask < MIN_ASK_FOR_LIQUIDITY:
+                self._log_snapshot(market, btc_prices, price_vs_ref, minutes_left,
+                                  signal="no", signal_skipped=True,
+                                  skip_reason="no_liquidity",
+                                  vol_regime=vol_regime, trend_30m=trend_30m)
+                return
+            entry_price = min(market.no_ask + PRICE_BUFFER, MAX_ENTRY_PRICE)
 
         # Calculate contracts
         contracts = int(self.position_size / entry_price)
